@@ -52,6 +52,12 @@ export {
 	type SseSink,
 	type StreamToResult,
 } from "./sse.js";
+export type {
+	FakeCall,
+	FakeOptions,
+	FakeProvider,
+	FakeReply,
+} from "./testing/FakeProvider.js";
 export {
 	defineTool,
 	type PolarisTool,

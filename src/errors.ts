@@ -138,6 +138,18 @@ export const E_POLARIS_PROVIDER_UNREACHABLE = createError<[string, string]>(
 	502,
 );
 
+/** The test fake was asked for a reply it was not given. */
+export const E_POLARIS_FAKE_NO_REPLY = createError(
+	"[polaris] the fake has no reply left. Script one with fake.reply(), fake.replyJson(), fake.callTool() or fake.fail().",
+	"E_POLARIS_FAKE_NO_REPLY",
+);
+
+/** An assertion of the test fake does not hold. */
+export const E_POLARIS_ASSERTION_FAILED = createError<[string, string]>(
+	"[polaris] fake.%s() failed: %s",
+	"E_POLARIS_ASSERTION_FAILED",
+);
+
 /**
  * A provider call failed, and its error mentioned a key given for that call.
  * The message is the original one with the key replaced, and the original

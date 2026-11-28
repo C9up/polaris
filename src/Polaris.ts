@@ -20,6 +20,7 @@ import {
 } from "./PolarisClient.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
 import type { SseSink, StreamToResult } from "./sse.js";
+import { type FakeOptions, FakeProvider } from "./testing/FakeProvider.js";
 import type {
 	ChatRequest,
 	ChatResponse,
@@ -88,6 +89,12 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 	readonly #default: string | undefined;
 	readonly #options: ClientOptions;
 	readonly #clients = new Map<string, PolarisClient>();
+	#fake:
+		| {
+				readonly provider: FakeProvider;
+				readonly clients: Map<string, PolarisClient>;
+		  }
+		| undefined;
 
 	constructor(config: PolarisConfig<KnownProviders>) {
 		const providers: Record<string, ProviderFactory> = config.providers;
@@ -166,9 +173,6 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 		const selected: string | undefined = name ?? this.#default;
 		if (selected === undefined) throw new E_POLARIS_NO_DEFAULT_PROVIDER();
 
-		const cached = this.#clients.get(selected);
-		if (cached) return cached;
-
 		const factory = Object.hasOwn(this.#providers, selected)
 			? this.#providers[selected]
 			: undefined;
@@ -178,6 +182,22 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 				`Declared: ${Object.keys(this.#providers).join(", ")}.`,
 			]);
 		}
+
+		const fake = this.#fake;
+		if (fake !== undefined) {
+			const faked =
+				fake.clients.get(selected) ??
+				new PolarisClient(
+					selected,
+					fake.provider.driver(selected),
+					this.#options,
+				);
+			fake.clients.set(selected, faked);
+			return faked;
+		}
+
+		const cached = this.#clients.get(selected);
+		if (cached) return cached;
 		const driver: unknown = factory();
 		if (!isDriver(driver)) {
 			throw new E_POLARIS_INVALID_CONFIG([
@@ -187,6 +207,24 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 		const client = new PolarisClient(selected, driver, this.#options);
 		this.#clients.set(selected, client);
 		return client;
+	}
+
+	/**
+	 * Answer every request from a script instead of the providers, until
+	 * `restore()`: for tests. Prices, budgets and the log apply as usual.
+	 *
+	 *   const fake = polaris.fake()
+	 *   fake.reply('Bonjour')
+	 */
+	fake(options?: FakeOptions): FakeProvider {
+		const provider = new FakeProvider(options);
+		this.#fake = { provider, clients: new Map() };
+		return provider;
+	}
+
+	/** Back to the real providers after `fake()`. */
+	restore(): void {
+		this.#fake = undefined;
 	}
 
 	/** `use().chat()`: the default provider. */

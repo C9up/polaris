@@ -432,6 +432,43 @@ leaves the server. Asking a provider for something it cannot do raises
 `E_POLARIS_UNSUPPORTED` the same way on every provider: tools, structured
 output, images, streaming or embeddings.
 
+## Testing
+
+`polaris.fake()` makes every provider answer from a script until `restore()`:
+no network, no key.
+
+```ts
+const fake = polaris.fake()
+fake
+  .reply('Bonjour') // a text reply
+  .callTool('canton_rule', { canton: 'GE' }) // a turn that calls a tool
+  .replyJson({ canton: 'VD', borderCommuter: true }) // a structured answer
+  .reply({ text: 'Hello', chunks: ['Hel', 'lo'], usage: { inputTokens: 900, outputTokens: 40 } })
+  .fail(new errors.E_POLARIS_RATE_LIMITED(['fake', 'slow down']))
+
+await assistant.answer(question)
+
+fake.assertSent((request) => request.system?.includes('newcomer'))
+fake.assertSentCount(2)
+fake.calls // every call: operation, provider, request, per-call key
+polaris.restore()
+```
+
+Each request takes the next scripted reply, in order; a request the script
+did not plan for raises `E_POLARIS_FAKE_NO_REPLY`. `replyJson()` answers as
+structured output, or through the answer's tool when the fake is told it has
+no structured output (`polaris.fake({ features: { structuredOutput: false } })`).
+Streams send the reply's chunks, then `done`. Embeddings return the same
+vector for the same text (`fake.embedWith(fn)` to choose them).
+
+The fake reports usage (10 input and 10 output tokens unless the reply says
+otherwise), so prices, budgets and the exchange log run as they would against
+a provider. It answers with the model `fake-model` unless the request names
+one: give it a price to test cost code.
+
+`FakeProvider` is also exported from `@c9up/polaris/testing`, to declare it as
+a provider of its own: `providers: { main: () => fake.driver('main') }`.
+
 ## Write a driver
 
 A driver is an object with a provider name, the features it supports and a
@@ -492,6 +529,8 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_PROVIDER_REJECTED` | The provider rejected the request itself (400, 404…). HTTP status 502. |
 | `E_POLARIS_PROVIDER_UNREACHABLE` | The provider could not be reached. HTTP status 502. |
 | `E_POLARIS_PROVIDER_FAILED` | A provider error mentioned the call's key; the key is removed. |
+| `E_POLARIS_FAKE_NO_REPLY` | The test fake was asked for a reply it was not given. |
+| `E_POLARIS_ASSERTION_FAILED` | An assertion of the test fake does not hold. |
 | `E_POLARIS_NOT_BOOTED` | `services/main` was used before the provider booted. |
 
 ## License
