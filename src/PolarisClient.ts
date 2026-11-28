@@ -1,3 +1,5 @@
+import type { Cost } from "./cost.js";
+import { estimateChat, estimateEmbed } from "./cost.js";
 import {
 	E_POLARIS_INVALID_CONFIG,
 	E_POLARIS_INVALID_REQUEST,
@@ -7,6 +9,7 @@ import {
 	E_POLARIS_UNSUPPORTED,
 } from "./errors.js";
 import { type ExtractRequest, type ExtractResult, extract } from "./extract.js";
+import { addCost, type MeterConfig, openTicket, type Ticket } from "./meter.js";
 import { scrub } from "./redact.js";
 import { addUsage, NO_USAGE } from "./response.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
@@ -44,6 +47,14 @@ export interface CallOptions {
 	readonly apiKey?: string;
 	/** Overrides the configured deadline for this call, in ms. */
 	readonly timeout?: number;
+	/**
+	 * The budget scope this call is charged to (`user:42`, `tenant:7`): its
+	 * estimated cost is reserved first, and the call refused if the scope's
+	 * limit would be passed.
+	 */
+	readonly scope?: string;
+	/** The most this one request may cost, as a decimal string in the pricing currency. */
+	readonly maxCost?: string;
 }
 
 /** A request whose tools polaris runs itself. */
@@ -70,6 +81,8 @@ export interface RunResult {
 	readonly steps: number;
 	/** Tokens of every request of the run, added up. */
 	readonly usage: Usage;
+	/** What every request of the run cost, added up, when each one is priced. */
+	readonly cost?: Cost;
 }
 
 const DEFAULT_MAX_STEPS = 8;
@@ -89,6 +102,7 @@ export interface ClientOptions {
 	readonly timeout: number;
 	readonly maxResponseBytes: number;
 	readonly fetch: Transport;
+	readonly meter: MeterConfig;
 }
 
 /** `setTimeout`'s ceiling: a longer delay fires at once. */
@@ -159,14 +173,22 @@ export class PolarisClient {
 	): Promise<ChatResponse> {
 		this.#checkChat(request);
 		const prepared = this.#prepare(options, undefined);
+		const ticket = await this.#openChat("chat", request, options, false);
+		let response: ChatResponse;
 		try {
-			return await untilAborted(
+			response = await untilAborted(
 				this.#driver.chat(request, prepared.call),
 				prepared.call.signal,
 			);
 		} catch (error) {
-			throw this.#translate(error, prepared, options);
+			const translated = this.#translate(error, prepared, options);
+			await ticket.fail(translated, {
+				cancelled: options.signal?.aborted === true,
+				spent: false,
+			});
+			throw translated;
 		}
+		return this.#priced(response, ticket);
 	}
 
 	/**
@@ -187,7 +209,10 @@ export class PolarisClient {
 
 		const stop = new AbortController();
 		const prepared = this.#prepare(options, stop.signal);
+		const ticket = await this.#openChat("stream", request, options, true);
 		let finished = false;
+		let started = false;
+		let settled = false;
 		let iterator: AsyncIterator<StreamEvent> | undefined;
 		try {
 			iterator = open
@@ -202,14 +227,36 @@ export class PolarisClient {
 						"an event came after the final `done`",
 					]);
 				}
-				if (next.value.type === "done") finished = true;
+				started = true;
+				if (next.value.type === "done") {
+					finished = true;
+					settled = true;
+					yield {
+						type: "done",
+						response: await this.#priced(next.value.response, ticket),
+					};
+					continue;
+				}
 				yield next.value;
 			}
 			if (!finished) throw new E_POLARIS_STREAM_INCOMPLETE([driver.provider]);
 		} catch (error) {
-			throw this.#translate(error, prepared, options);
+			const translated = this.#translate(error, prepared, options);
+			settled = true;
+			await ticket.fail(translated, {
+				cancelled: options.signal?.aborted === true,
+				spent: started,
+			});
+			throw translated;
 		} finally {
 			if (!finished) stop.abort();
+			// A consumer that left early: the provider was asked, and may bill it.
+			if (!settled) {
+				await ticket.fail(new ClientLeft(), {
+					cancelled: true,
+					spent: started,
+				});
+			}
 			await iterator?.return?.().catch(() => undefined);
 		}
 	}
@@ -233,6 +280,8 @@ export class PolarisClient {
 		const signal = options.signal ?? new AbortController().signal;
 		const messages: Message[] = [...request.messages];
 		let usage: Usage = NO_USAGE;
+		let cost: Cost | undefined;
+		let priced = true;
 
 		for (let step = 1; step <= maxSteps; step++) {
 			// A copy per request: the history grows after it is sent, and what a
@@ -242,6 +291,8 @@ export class PolarisClient {
 				options,
 			);
 			usage = addUsage(usage, response.usage);
+			cost = addCost(cost, response.cost);
+			priced = priced && response.cost !== undefined;
 			messages.push(response.message);
 
 			// A paused turn goes back as it is, and the provider carries on.
@@ -250,7 +301,13 @@ export class PolarisClient {
 				response.stopReason !== "tool_use" ||
 				response.toolCalls.length === 0
 			) {
-				return { response, messages, steps: step, usage };
+				return {
+					response,
+					messages,
+					steps: step,
+					usage,
+					...(priced && cost !== undefined ? { cost } : {}),
+				};
 			}
 			messages.push({
 				role: "user",
@@ -347,6 +404,15 @@ export class PolarisClient {
 		}
 
 		const prepared = this.#prepare(options, undefined);
+		const ticket = await openTicket(this.#options.meter, {
+			operation: "embed",
+			provider: driver.provider,
+			request,
+			model: request.model ?? driver.defaults?.embeddingModel,
+			estimate: (price) => estimateEmbed(price, request),
+			...(options.scope !== undefined ? { scope: options.scope } : {}),
+			...(options.maxCost !== undefined ? { maxCost: options.maxCost } : {}),
+		});
 		let response: EmbedResponse;
 		try {
 			response = await untilAborted(
@@ -354,7 +420,12 @@ export class PolarisClient {
 				prepared.call.signal,
 			);
 		} catch (error) {
-			throw this.#translate(error, prepared, options);
+			const translated = this.#translate(error, prepared, options);
+			await ticket.fail(translated, {
+				cancelled: options.signal?.aborted === true,
+				spent: false,
+			});
+			throw translated;
 		}
 
 		if (response.vectors.length !== request.inputs.length) {
@@ -372,7 +443,53 @@ export class PolarisClient {
 				`vectors do not all have the announced ${response.dimensions} dimensions`,
 			]);
 		}
-		return response;
+		const cost = await ticket.finish({
+			model: response.model,
+			usage: { ...NO_USAGE, inputTokens: response.usage.inputTokens },
+			response,
+		});
+		return cost !== undefined ? { ...response, cost } : response;
+	}
+
+	/** Open the meter of a chat request: price it, check its budget, reserve. */
+	#openChat(
+		operation: "chat" | "stream",
+		request: ChatRequest,
+		options: CallOptions,
+		streaming: boolean,
+	): Promise<Ticket> {
+		const defaults = this.#driver.defaults;
+		const maxTokens =
+			request.maxTokens ??
+			(streaming ? defaults?.streamMaxTokens : defaults?.maxTokens);
+		return openTicket(this.#options.meter, {
+			operation,
+			provider: this.#driver.provider,
+			request,
+			model: request.model ?? defaults?.model,
+			estimate: (price) => {
+				if (maxTokens === undefined) {
+					throw new E_POLARIS_INVALID_REQUEST([
+						"a budget applies: set `maxTokens`, the provider declares no default",
+					]);
+				}
+				return estimateChat(price, request, maxTokens);
+			},
+			...(options.scope !== undefined ? { scope: options.scope } : {}),
+			...(options.maxCost !== undefined ? { maxCost: options.maxCost } : {}),
+		});
+	}
+
+	/** Close the meter of an answered chat request, and put its cost on it. */
+	async #priced(response: ChatResponse, ticket: Ticket): Promise<ChatResponse> {
+		const cost = await ticket.finish({
+			model: response.model,
+			usage: response.usage,
+			responseId: response.id,
+			stopReason: response.stopReason,
+			response,
+		});
+		return cost !== undefined ? { ...response, cost } : response;
 	}
 
 	#checkChat(request: ChatRequest): void {

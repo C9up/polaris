@@ -65,6 +65,19 @@ export const E_POLARIS_INVALID_OUTPUT = createError<[string, string]>(
 	"E_POLARIS_INVALID_OUTPUT",
 );
 
+/** A request would go past its own `maxCost`, or its scope's budget. Nothing was sent. */
+export const E_POLARIS_BUDGET_EXCEEDED = createError<[string, string]>(
+	"[polaris] the budget of %s (%s) does not cover this request.",
+	"E_POLARIS_BUDGET_EXCEEDED",
+	429,
+);
+
+/** A budget applies, but the price table has no price for the model. Nothing was sent. */
+export const E_POLARIS_UNKNOWN_PRICE = createError<[string]>(
+	"[polaris] a budget applies, but pricing has no price for the model '%s'.",
+	"E_POLARIS_UNKNOWN_PRICE",
+);
+
 /** A tool run was still calling tools at its last allowed step. */
 export const E_POLARIS_TOO_MANY_STEPS = createError<[number]>(
 	"[polaris] the model was still calling tools after %d steps.",

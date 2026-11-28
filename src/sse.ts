@@ -9,6 +9,7 @@
  * but cannot tell polaris that nobody listens any more.
  */
 
+import { codeOf } from "./log.js";
 import type { ChatResponse, StreamEvent, Usage } from "./types.js";
 
 /**
@@ -124,12 +125,4 @@ function dataOf(event: StreamEvent): unknown {
 			return data;
 		}
 	}
-}
-
-function codeOf(error: unknown): string | null {
-	const code: unknown =
-		error instanceof Error ? Reflect.get(error, "code") : undefined;
-	return typeof code === "string" && code.startsWith("E_POLARIS_")
-		? code
-		: null;
 }

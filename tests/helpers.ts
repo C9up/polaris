@@ -2,6 +2,7 @@ import { createResponse } from "../src/response.js";
 import type {
 	ChatRequest,
 	ChatResponse,
+	DriverDefaults,
 	DriverFeatures,
 	PolarisDriver,
 } from "../src/types.js";
@@ -9,6 +10,7 @@ import type {
 export interface DriverSpec {
 	readonly provider?: string;
 	readonly features?: Partial<DriverFeatures>;
+	readonly defaults?: DriverDefaults;
 	readonly chat?: PolarisDriver["chat"];
 	readonly stream?: PolarisDriver["stream"];
 	readonly embed?: PolarisDriver["embed"];
@@ -26,6 +28,7 @@ export function makeDriver(spec: DriverSpec = {}): PolarisDriver {
 		},
 		chat: spec.chat ?? (async () => reply("hello")),
 	};
+	if (spec.defaults) Object.assign(driver, { defaults: spec.defaults });
 	if (spec.stream) Object.assign(driver, { stream: spec.stream });
 	if (spec.embed) Object.assign(driver, { embed: spec.embed });
 	return driver;

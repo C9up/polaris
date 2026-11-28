@@ -40,6 +40,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@c9up/atom": "^0.1.17",
     "@c9up/flare": "^0.1.0"
   },
   "devDependencies": {

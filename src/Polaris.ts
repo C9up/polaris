@@ -1,3 +1,5 @@
+import { memoryBudgetStore } from "./budget.js";
+import { checkPricing } from "./cost.js";
 import {
 	E_POLARIS_INVALID_CONFIG,
 	E_POLARIS_NO_DEFAULT_PROVIDER,
@@ -126,12 +128,33 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 			throw new E_POLARIS_INVALID_CONFIG(["fetch must be a function"]);
 		}
 
+		if (config.pricing !== undefined) checkPricing(config.pricing);
+		if (config.budget !== undefined && config.pricing === undefined) {
+			throw new E_POLARIS_INVALID_CONFIG([
+				"a `budget` needs a `pricing` table to know what requests cost",
+			]);
+		}
+
 		this.#providers = providers;
 		this.#default = config.default;
 		this.#options = {
 			timeout,
 			maxResponseBytes,
 			fetch: config.fetch ?? ((input, init) => fetch(input, init)),
+			meter: {
+				...(config.pricing !== undefined ? { pricing: config.pricing } : {}),
+				...(config.budget !== undefined
+					? {
+							// One store for every provider of this manager: a scope's spend
+							// is its spend, whichever provider it went to.
+							budget: {
+								...config.budget,
+								store: config.budget.store ?? memoryBudgetStore(),
+							},
+						}
+					: {}),
+				...(config.log !== undefined ? { log: config.log } : {}),
+			},
 		};
 	}
 

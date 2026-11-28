@@ -4,8 +4,15 @@
 
 import "./augmentations.js";
 
+export {
+	type BudgetConfig,
+	type BudgetStore,
+	memoryBudgetStore,
+} from "./budget.js";
+export type { Cost, ModelPrice, Pricing } from "./cost.js";
 export * as errors from "./errors.js";
 export type { ExtractRequest, ExtractResult } from "./extract.js";
+export type { ExchangeEntry, ExchangeLog } from "./log.js";
 export {
 	type DeclaredProviders,
 	defineConfig,

@@ -9,6 +9,10 @@
  *   }
  */
 
+import type { BudgetConfig } from "./budget.js";
+import type { Cost, Pricing } from "./cost.js";
+import type { ExchangeLog } from "./log.js";
+
 /** A JSON Schema object, as providers take it for tools and structured output. */
 export type JsonSchema = { readonly [key: string]: unknown };
 
@@ -163,8 +167,12 @@ export type StopReason =
 	| "content_filter"
 	| "other";
 
-/** Tokens a request used. Counts a provider does not report are 0. */
+/**
+ * Tokens a request used. Counts a provider does not report are 0. The three
+ * input counts do not overlap, so each is billed at its own price.
+ */
 export interface Usage {
+	/** Input tokens billed at the full input price: neither read from nor written to a cache. */
 	readonly inputTokens: number;
 	readonly outputTokens: number;
 	/** Input tokens read from the provider's prompt cache. */
@@ -189,6 +197,8 @@ export interface ChatResponse {
 	readonly toolCalls: readonly ToolCallPart[];
 	readonly stopReason: StopReason;
 	readonly usage: Usage;
+	/** What the request cost, when the config has a price for the model. */
+	readonly cost?: Cost;
 }
 
 /**
@@ -217,6 +227,8 @@ export interface EmbedResponse {
 	/** One vector per input, in input order. */
 	readonly vectors: readonly Float32Array[];
 	readonly usage: { readonly inputTokens: number };
+	/** What the request cost, when the config has a price for the model. */
+	readonly cost?: Cost;
 }
 
 /** The `fetch` signature: what a driver sends its HTTP requests through. */
@@ -242,6 +254,14 @@ export interface DriverCall {
 	readonly apiKey: string | undefined;
 }
 
+/** A driver's defaults for a request that sets none. */
+export interface DriverDefaults {
+	readonly model?: string;
+	readonly embeddingModel?: string;
+	readonly maxTokens?: number;
+	readonly streamMaxTokens?: number;
+}
+
 /** The request features a driver can serve. */
 export interface DriverFeatures {
 	readonly tools: boolean;
@@ -258,6 +278,11 @@ export interface PolarisDriver {
 	/** The provider's name, carried by every response (`anthropic`, `openai-compatible`…). */
 	readonly provider: string;
 	readonly features: DriverFeatures;
+	/**
+	 * What a request uses when it sets none, so polaris can price a request
+	 * before it is sent (a budget needs it).
+	 */
+	readonly defaults?: DriverDefaults;
 	chat(request: ChatRequest, call: DriverCall): Promise<ChatResponse>;
 	stream?(request: ChatRequest, call: DriverCall): AsyncIterable<StreamEvent>;
 	embed?(request: EmbedRequest, call: DriverCall): Promise<EmbedResponse>;
@@ -268,6 +293,12 @@ export type ProviderFactory = () => PolarisDriver;
 
 /** Bounds every provider call. */
 export interface PolarisOptions {
+	/** Prices by model, to put a cost on every response and to keep budgets. */
+	readonly pricing?: Pricing;
+	/** Spending limits per scope (a user, a tenant), checked before each request. */
+	readonly budget?: BudgetConfig;
+	/** Receives every exchange with a provider, without message content by default. */
+	readonly log?: ExchangeLog;
 	/** Deadline for one call, streams included, in ms. Default 600 000 (10 minutes). */
 	readonly timeout?: number;
 	/** Largest response body accepted from a provider, in bytes. Default 32 MiB. */

@@ -311,6 +311,80 @@ Notes on the services, from their documentation:
 - **Workers AI** documents structured output for a few models only, and none
   while streaming.
 
+## Cost, budgets and the exchange log
+
+Declare your prices, and every response carries its cost, computed exactly
+with `@c9up/atom` (decimal strings, never floating point):
+
+```ts
+defineConfig({
+  providers: { claude: providers.anthropic({ model: 'claude-opus-5-5' }) },
+  pricing: {
+    currency: 'USD',
+    // Per million tokens, by the model id the provider answers with.
+    models: { 'claude-opus-5-5': { input: '4', output: '20', cacheRead: '0.2' } },
+  },
+})
+
+const reply = await polaris.chat(request)
+reply.cost // for example { amount: '0.0114', currency: 'USD' }
+reply.usage // { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
+```
+
+The three input counts never overlap: `inputTokens` are the tokens billed at
+the full input price, neither read from nor written to a cache. Cache prices
+default to the input price. `run()` and `extract()` add up the cost of their
+requests.
+
+### Budgets
+
+A budget limits what a scope (a user, a tenant) may spend:
+
+```ts
+defineConfig({
+  // ...
+  budget: {
+    limit: (scope) => (scope.startsWith('user:') ? '5' : undefined),
+    store: redisBudgetStore, // `add(scope, amount)` must be atomic
+  },
+})
+
+await polaris.chat(request, { scope: `user:${user.id}` })
+await polaris.chat(request, { maxCost: '0.50' }) // a ceiling for this one request
+```
+
+Before a request is sent, its most expensive outcome is estimated: its input
+from its length (erring high) and its output at the full `maxTokens`. That
+estimate is reserved on the scope; if the total would pass the limit, the
+reservation is taken back and the request refused with
+`E_POLARIS_BUDGET_EXCEEDED`, before anything is sent. Once the reply is in,
+the reservation is replaced by the real cost. Reserving rather than reading
+the spend is what keeps requests sent at the same moment from passing the
+limit together. A failed request gives its reservation back; a stream the
+client left after it started keeps it, as the provider may bill it.
+
+The default store is in memory: one process, lost on restart. A scope with no
+limit is neither refused nor counted. A budget needs a price for the model
+asked for, or the request is refused with `E_POLARIS_UNKNOWN_PRICE`: a budget
+cannot be kept for a model whose cost is unknown.
+
+### Exchange log
+
+```ts
+defineConfig({
+  // ...
+  log: { handler: (entry) => logger.info(entry, 'llm exchange') },
+})
+```
+
+Every exchange reaches `handler`: provider, model, operation, status (`ok`,
+`error`, `cancelled`), the polaris error code, stop reason, usage, cost,
+duration and scope. It holds no message content: conversations carry personal
+data. `content: true` adds the request and the response; `redact(entry)` runs
+before every entry is handed over, to take out what must not be kept. A
+per-call key never appears in an entry, and a handler that throws does not
+fail the call.
+
 ## A key per call
 
 When each account brings its own provider key, pass it with the call:
@@ -392,6 +466,8 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_TIMEOUT` | The call ran past its deadline. |
 | `E_POLARIS_RESPONSE_TOO_LARGE` | The provider sent more than `maxResponseBytes`. |
 | `E_POLARIS_STREAM_INCOMPLETE` | A stream ended without its final response. |
+| `E_POLARIS_BUDGET_EXCEEDED` | A request would pass its `maxCost` or its scope's budget. Nothing was sent. HTTP status 429. |
+| `E_POLARIS_UNKNOWN_PRICE` | A budget applies, but `pricing` has no price for the model. Nothing was sent. |
 | `E_POLARIS_INVALID_OUTPUT` | `extract()` got no answer matching the schema, after its retries; or the answer was refused or cut. |
 | `E_POLARIS_TOO_MANY_STEPS` | `run()` reached `maxSteps` with the model still calling tools. |
 | `E_POLARIS_INVALID_RESPONSE` | A driver broke the contract (wrong number of vectors…). |

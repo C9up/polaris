@@ -21,6 +21,7 @@ import type {
 	ChatRequest,
 	ChatResponse,
 	DriverCall,
+	DriverDefaults,
 	DriverFeatures,
 	EmbedRequest,
 	EmbedResponse,
@@ -107,6 +108,7 @@ interface StreamState {
 class OpenAICompatibleDriver implements PolarisDriver {
 	readonly provider: string;
 	readonly features: DriverFeatures;
+	readonly defaults: DriverDefaults;
 	readonly embed?: (
 		request: EmbedRequest,
 		call: DriverCall,
@@ -147,6 +149,12 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			structuredOutput: true,
 			images: false,
 			...config.features,
+		};
+		this.defaults = {
+			model: config.model,
+			embeddingModel: config.embeddingModel,
+			maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+			streamMaxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
 		};
 		const embeddingModel = config.embeddingModel;
 		if (embeddingModel !== undefined) {
@@ -616,10 +624,12 @@ function toUsage(usage: Record<string, unknown>): Usage {
 	const details = isRecord(usage.prompt_tokens_details)
 		? usage.prompt_tokens_details
 		: {};
+	// `prompt_tokens` counts the cached tokens too; polaris's input count does not.
+	const cached = count(details.cached_tokens);
 	return {
-		inputTokens: count(usage.prompt_tokens),
+		inputTokens: Math.max(0, count(usage.prompt_tokens) - cached),
 		outputTokens: count(usage.completion_tokens),
-		cacheReadTokens: count(details.cached_tokens),
+		cacheReadTokens: cached,
 		cacheWriteTokens: 0,
 	};
 }

@@ -23,6 +23,7 @@ import type {
 	ChatRequest,
 	ChatResponse,
 	DriverCall,
+	DriverDefaults,
 	DriverFeatures,
 	JsonSchema,
 	Message,
@@ -127,6 +128,7 @@ function loadSdk(): Promise<Loaded> {
 class AnthropicDriver implements PolarisDriver {
 	readonly provider = PROVIDER;
 	readonly features = FEATURES;
+	readonly defaults: DriverDefaults;
 	readonly #config: AnthropicConfig;
 
 	constructor(config: AnthropicConfig) {
@@ -149,6 +151,11 @@ class AnthropicDriver implements PolarisDriver {
 			]);
 		}
 		this.#config = config;
+		this.defaults = {
+			model: config.model,
+			maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+			streamMaxTokens: config.maxTokens ?? DEFAULT_STREAM_MAX_TOKENS,
+		};
 	}
 
 	async chat(request: ChatRequest, call: DriverCall): Promise<ChatResponse> {

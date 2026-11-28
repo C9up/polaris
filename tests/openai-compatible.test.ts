@@ -336,7 +336,8 @@ describe("OpenAI-compatible response", () => {
 		]);
 		expect(response.stopReason).toBe("tool_use");
 		expect(response.usage).toEqual({
-			inputTokens: 12,
+			// prompt_tokens 12, of which 4 read from the cache.
+			inputTokens: 8,
 			outputTokens: 7,
 			cacheReadTokens: 4,
 			cacheWriteTokens: 0,
