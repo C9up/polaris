@@ -10,10 +10,10 @@ export default defineConfig({
 			// Set just under what the suite actually reaches, so the gate can
 			// only be crossed downwards on purpose.
 			thresholds: {
-				lines: 97,
-				statements: 94,
-				branches: 93,
-				functions: 92,
+				lines: 98,
+				statements: 96,
+				branches: 95,
+				functions: 94,
 			},
 		},
 	},

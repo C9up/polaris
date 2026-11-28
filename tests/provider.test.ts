@@ -108,7 +108,7 @@ describe("createResponse", () => {
 			stopReason: "tool_use",
 			usage: { inputTokens: 12 },
 			content: [
-				{ type: "reasoning", text: "thinking", provider: "p" },
+				{ type: "reasoning", text: "thinking" },
 				{ type: "text", text: "Let me " },
 				{ type: "tool_call", id: "t1", name: "lookup", input: { q: 1 } },
 				{ type: "text", text: "check." },

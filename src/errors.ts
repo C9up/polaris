@@ -71,6 +71,48 @@ export const E_POLARIS_INVALID_RESPONSE = createError<[string, string]>(
 	"E_POLARIS_INVALID_RESPONSE",
 );
 
+/*
+ * What a provider answered, once its driver's retries are spent. The HTTP
+ * status is the one an application's exception handler sends on if the error
+ * reaches it: the provider's own status (a 401 for a bad provider key) says
+ * nothing true about the end user's request, so it is never passed through.
+ */
+
+/** The provider refused the key (401, 403). */
+export const E_POLARIS_AUTHENTICATION = createError<[string, string]>(
+	"[polaris] '%s' refused the credentials: %s",
+	"E_POLARIS_AUTHENTICATION",
+	502,
+);
+
+/** The provider is rate limiting this key (429), after the retries. */
+export const E_POLARIS_RATE_LIMITED = createError<[string, string]>(
+	"[polaris] '%s' is rate limiting: %s",
+	"E_POLARIS_RATE_LIMITED",
+	503,
+);
+
+/** The provider is overloaded or failing (5xx, 529), after the retries. */
+export const E_POLARIS_PROVIDER_UNAVAILABLE = createError<[string, string]>(
+	"[polaris] '%s' is unavailable: %s",
+	"E_POLARIS_PROVIDER_UNAVAILABLE",
+	503,
+);
+
+/** The provider rejected the request itself (400, 404, 413, 422…). */
+export const E_POLARIS_PROVIDER_REJECTED = createError<[string, string]>(
+	"[polaris] '%s' rejected the request: %s",
+	"E_POLARIS_PROVIDER_REJECTED",
+	502,
+);
+
+/** The provider could not be reached (DNS, connection, TLS), after the retries. */
+export const E_POLARIS_PROVIDER_UNREACHABLE = createError<[string, string]>(
+	"[polaris] '%s' could not be reached: %s",
+	"E_POLARIS_PROVIDER_UNREACHABLE",
+	502,
+);
+
 /**
  * A provider call failed, and its error mentioned a key given for that call.
  * The message is the original one with the key replaced, and the original

@@ -12,10 +12,26 @@
 /** A JSON Schema object, as providers take it for tools and structured output. */
 export type JsonSchema = { readonly [key: string]: unknown };
 
+/**
+ * The block a part was read from, as its provider sent it.
+ *
+ * A driver sends a part whose origin is its own provider back as this block,
+ * untouched: a provider may require the history it receives to be exactly what
+ * it returned (Claude ties its reasoning blocks to the conversation), and a
+ * neutral rewrite would drop what polaris does not model (a signature,
+ * citations). A driver for another provider ignores the origin and uses the
+ * neutral fields.
+ */
+export interface Origin {
+	readonly provider: string;
+	readonly block: unknown;
+}
+
 /** Plain text, from either side of the conversation. */
 export interface TextPart {
 	readonly type: "text";
 	readonly text: string;
+	readonly origin?: Origin;
 }
 
 /** An image sent by the user, base64-encoded. */
@@ -27,18 +43,14 @@ export interface ImagePart {
 }
 
 /**
- * The model's reasoning, when the provider returns it.
- *
- * `providerData` is what the provider needs to receive back, untouched, on the
- * next turn (a signature, an encrypted block). It only means something to the
- * provider named in `provider`; a driver for another provider leaves the part
- * out of what it sends.
+ * The model's reasoning, when the provider returns it. Its text may be empty
+ * (hidden or encrypted reasoning). Only the provider in `origin` can take it
+ * back; a driver for another provider leaves it out of what it sends.
  */
 export interface ReasoningPart {
 	readonly type: "reasoning";
 	readonly text: string;
-	readonly provider: string;
-	readonly providerData?: unknown;
+	readonly origin?: Origin;
 }
 
 /** A tool the model asks the application to run. */
@@ -48,6 +60,17 @@ export interface ToolCallPart {
 	readonly name: string;
 	/** The arguments as the model wrote them, parsed from JSON, not yet validated. */
 	readonly input: unknown;
+	readonly origin?: Origin;
+}
+
+/**
+ * A block with no neutral equivalent (a server-side tool's result, a
+ * compaction summary), kept so the conversation can go back to its provider
+ * unchanged. Other providers leave it out.
+ */
+export interface ProviderPart {
+	readonly type: "provider";
+	readonly origin: Origin;
 }
 
 /** The answer to a {@link ToolCallPart}, sent back by the user side. */
@@ -59,7 +82,11 @@ export interface ToolResultPart {
 }
 
 export type UserPart = TextPart | ImagePart | ToolResultPart;
-export type AssistantPart = TextPart | ReasoningPart | ToolCallPart;
+export type AssistantPart =
+	| TextPart
+	| ReasoningPart
+	| ToolCallPart
+	| ProviderPart;
 export type ContentPart = UserPart | AssistantPart;
 
 export interface UserMessage {

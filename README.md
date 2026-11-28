@@ -5,9 +5,9 @@ request and reads a reply the same way, whether it talks to Claude, to an
 OpenAI-compatible endpoint or to a model running on your own server.
 Switching provider is a config change.
 
-This version ships the manager, the request and response shapes, and the
-contract a provider driver implements. The Anthropic and OpenAI-compatible
-drivers are not in it yet.
+This version ships the manager, the request and response shapes, the contract
+a provider driver implements, and the Anthropic driver. The OpenAI-compatible
+driver is not in it yet.
 
 ## Install
 
@@ -26,12 +26,15 @@ providers: [() => import('@c9up/polaris/provider')]
 `config/polaris.ts` declares the providers by name and picks a default:
 
 ```ts
-import { defineConfig, type InferProviders } from '@c9up/polaris'
+import { defineConfig, type InferProviders, providers } from '@c9up/polaris'
 
 const polarisConfig = defineConfig({
-  default: 'main',
+  default: 'claude',
   providers: {
-    main: () => myDriver({ apiKey: env.get('LLM_API_KEY') }),
+    claude: providers.anthropic({
+      model: 'claude-opus-5-5',
+      apiKey: env.get('ANTHROPIC_API_KEY'),
+    }),
   },
   // Optional bounds, applied to every call:
   timeout: 600_000, // ms, per call, streams included
@@ -45,7 +48,7 @@ declare module '@c9up/polaris/types' {
 }
 ```
 
-The `declare module` block makes `polaris.use('main')` type-checked: a name
+The `declare module` block makes `polaris.use('claude')` type-checked: a name
 that is not in `providers` does not compile.
 
 ## Send a request
@@ -53,7 +56,7 @@ that is not in `providers` does not compile.
 ```ts
 import polaris from '@c9up/polaris/services/main'
 
-const reply = await polaris.use('main').chat({
+const reply = await polaris.use('claude').chat({
   system: 'Answer in one sentence.',
   messages: [{ role: 'user', content: 'What is a cross-border commuter?' }],
 })
@@ -86,12 +89,47 @@ const { vectors, dimensions } = await polaris.embed({ inputs: ['first text', 'se
 
 One `Float32Array` per input, in input order.
 
+## Claude
+
+`providers.anthropic()` talks to Claude through the official SDK. Install it
+next to polaris; it is loaded the first time the provider is used:
+
+```sh
+pnpm add @anthropic-ai/sdk
+```
+
+| Option | What it does |
+|---|---|
+| `model` | The model every request uses, unless the request names another. Required. |
+| `apiKey` | The API key. Without it, the SDK reads `ANTHROPIC_API_KEY`. |
+| `baseURL` | Another endpoint that speaks the Anthropic API. |
+| `maxTokens` | The output limit when a request sets none. Default 16 000, or 64 000 for a stream. |
+| `maxRetries` | How many times a rate-limited, overloaded or failed request is retried, following the API's `retry-after`. Default 2. All retries stay within the call's deadline. |
+| `fallbacks` | When the model declines a request, run it again on a fallback model: `'default'` lets the API choose, or name the models. Recommended on the current Opus, Sonnet and Fable models. |
+| `betas` | Extra `anthropic-beta` flags sent with every request. |
+
+Fields polaris does not model go through `providerOptions.anthropic`, as they
+are written in the API:
+
+```ts
+await polaris.chat({
+  messages,
+  providerOptions: { anthropic: { thinking: { type: 'adaptive', display: 'summarized' } } },
+})
+```
+
+Claude's reasoning comes back as `reasoning` parts. Every part of a reply keeps
+the block Claude sent (`origin`), so a reply passed back in the next request
+reaches Claude exactly as Claude wrote it: Claude rejects a history whose
+reasoning was altered. Blocks with no neutral equivalent, such as the result
+of a server-side tool, come back as `provider` parts for the same reason.
+
 ## A key per call
 
 When each account brings its own provider key, pass it with the call:
 
 ```ts
-await polaris.use('main').chat(request, { apiKey: account.llmKey })
+await polaris.use('claude').chat(request, { apiKey: account.llmKey })
 ```
 
 It replaces the configured key for that call only. If the provider's error
@@ -168,6 +206,11 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_RESPONSE_TOO_LARGE` | The provider sent more than `maxResponseBytes`. |
 | `E_POLARIS_STREAM_INCOMPLETE` | A stream ended without its final response. |
 | `E_POLARIS_INVALID_RESPONSE` | A driver broke the contract (wrong number of vectors…). |
+| `E_POLARIS_AUTHENTICATION` | The provider refused the key (401, 403). HTTP status 502. |
+| `E_POLARIS_RATE_LIMITED` | The provider is rate limiting, after the retries. HTTP status 503. |
+| `E_POLARIS_PROVIDER_UNAVAILABLE` | The provider is overloaded or failing, after the retries. HTTP status 503. |
+| `E_POLARIS_PROVIDER_REJECTED` | The provider rejected the request itself (400, 404…). HTTP status 502. |
+| `E_POLARIS_PROVIDER_UNREACHABLE` | The provider could not be reached. HTTP status 502. |
 | `E_POLARIS_PROVIDER_FAILED` | A provider error mentioned the call's key; the key is removed. |
 | `E_POLARIS_NOT_BOOTED` | `services/main` was used before the provider booted. |
 
