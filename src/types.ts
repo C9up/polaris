@@ -1,0 +1,270 @@
+/**
+ * The shapes polaris speaks: one message model, one request, one response and
+ * one stream for every provider, and the contract a provider driver fills.
+ *
+ * Also the module an application augments to type `polaris.use(name)`:
+ *
+ *   declare module '@c9up/polaris/types' {
+ *     interface ProvidersList extends InferProviders<typeof polarisConfig> {}
+ *   }
+ */
+
+/** A JSON Schema object, as providers take it for tools and structured output. */
+export type JsonSchema = { readonly [key: string]: unknown };
+
+/** Plain text, from either side of the conversation. */
+export interface TextPart {
+	readonly type: "text";
+	readonly text: string;
+}
+
+/** An image sent by the user, base64-encoded. */
+export interface ImagePart {
+	readonly type: "image";
+	readonly mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+	/** The image bytes, base64-encoded, without a `data:` prefix. */
+	readonly data: string;
+}
+
+/**
+ * The model's reasoning, when the provider returns it.
+ *
+ * `providerData` is what the provider needs to receive back, untouched, on the
+ * next turn (a signature, an encrypted block). It only means something to the
+ * provider named in `provider`; a driver for another provider leaves the part
+ * out of what it sends.
+ */
+export interface ReasoningPart {
+	readonly type: "reasoning";
+	readonly text: string;
+	readonly provider: string;
+	readonly providerData?: unknown;
+}
+
+/** A tool the model asks the application to run. */
+export interface ToolCallPart {
+	readonly type: "tool_call";
+	readonly id: string;
+	readonly name: string;
+	/** The arguments as the model wrote them, parsed from JSON, not yet validated. */
+	readonly input: unknown;
+}
+
+/** The answer to a {@link ToolCallPart}, sent back by the user side. */
+export interface ToolResultPart {
+	readonly type: "tool_result";
+	readonly toolCallId: string;
+	readonly content: string;
+	readonly isError?: boolean;
+}
+
+export type UserPart = TextPart | ImagePart | ToolResultPart;
+export type AssistantPart = TextPart | ReasoningPart | ToolCallPart;
+export type ContentPart = UserPart | AssistantPart;
+
+export interface UserMessage {
+	readonly role: "user";
+	readonly content: string | readonly UserPart[];
+}
+
+export interface AssistantMessage {
+	readonly role: "assistant";
+	readonly content: string | readonly AssistantPart[];
+}
+
+export type Message = UserMessage | AssistantMessage;
+
+/** A tool the model may call. */
+export interface ToolDefinition {
+	readonly name: string;
+	readonly description: string;
+	readonly inputSchema: JsonSchema;
+}
+
+/** Ask for a reply that is one JSON value matching `schema`. */
+export interface OutputFormat {
+	readonly name: string;
+	readonly schema: JsonSchema;
+	readonly description?: string;
+}
+
+/** How hard the model works on a reply, for providers that let you choose. */
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface ChatRequest {
+	/** Overrides the provider's configured model for this request. */
+	readonly model?: string;
+	readonly system?: string;
+	readonly messages: readonly Message[];
+	readonly maxTokens?: number;
+	readonly tools?: readonly ToolDefinition[];
+	/**
+	 * `auto` lets the model decide; `none` forbids tool calls. There is no
+	 * "force this tool": the current Claude models refuse it, and structured
+	 * output covers what forcing was used for.
+	 */
+	readonly toolChoice?: "auto" | "none";
+	readonly output?: OutputFormat;
+	readonly stopSequences?: readonly string[];
+	readonly effort?: Effort;
+	/**
+	 * Provider-specific fields, passed through by the driver that knows them
+	 * and ignored by the others.
+	 */
+	readonly providerOptions?: { readonly [provider: string]: unknown };
+}
+
+/**
+ * Why the model stopped.
+ *
+ * - `end`: it finished its reply.
+ * - `max_tokens`: it hit the output limit; the reply is cut.
+ * - `tool_use`: it is waiting for tool results.
+ * - `stop_sequence`: it wrote one of the request's stop sequences.
+ * - `refusal`: the provider declined to answer; the content may be empty.
+ * - `pause`: the provider paused a long turn; send the reply back to resume it.
+ * - `content_filter`: the provider filtered the content.
+ * - `other`: a reason polaris does not know yet.
+ */
+export type StopReason =
+	| "end"
+	| "max_tokens"
+	| "tool_use"
+	| "stop_sequence"
+	| "refusal"
+	| "pause"
+	| "content_filter"
+	| "other";
+
+/** Tokens a request used. Counts a provider does not report are 0. */
+export interface Usage {
+	readonly inputTokens: number;
+	readonly outputTokens: number;
+	/** Input tokens read from the provider's prompt cache. */
+	readonly cacheReadTokens: number;
+	/** Input tokens written to the provider's prompt cache. */
+	readonly cacheWriteTokens: number;
+}
+
+export interface ChatResponse {
+	/** The provider's id for this response. */
+	readonly id: string;
+	/** The provider that answered, as its driver names itself. */
+	readonly provider: string;
+	/** The model that answered, as the provider reports it. */
+	readonly model: string;
+	readonly message: AssistantMessage & {
+		readonly content: readonly AssistantPart[];
+	};
+	/** The text parts of the reply, joined. */
+	readonly text: string;
+	/** The tool calls of the reply, in order. */
+	readonly toolCalls: readonly ToolCallPart[];
+	readonly stopReason: StopReason;
+	readonly usage: Usage;
+}
+
+/**
+ * What a stream yields: text and reasoning as they arrive, each tool call once
+ * its arguments are complete, then exactly one `done` with the whole response.
+ */
+export type StreamEvent =
+	| { readonly type: "text"; readonly text: string }
+	| { readonly type: "reasoning"; readonly text: string }
+	| { readonly type: "tool_call"; readonly call: ToolCallPart }
+	| { readonly type: "done"; readonly response: ChatResponse };
+
+export interface EmbedRequest {
+	/** Overrides the provider's configured embedding model for this request. */
+	readonly model?: string;
+	readonly inputs: readonly string[];
+	/** Asks for vectors of this size, for models that can shorten them. */
+	readonly dimensions?: number;
+}
+
+export interface EmbedResponse {
+	readonly provider: string;
+	readonly model: string;
+	/** The length of every vector. */
+	readonly dimensions: number;
+	/** One vector per input, in input order. */
+	readonly vectors: readonly Float32Array[];
+	readonly usage: { readonly inputTokens: number };
+}
+
+/** The `fetch` signature: what a driver sends its HTTP requests through. */
+export type Transport = (
+	input: string | URL | Request,
+	init?: RequestInit,
+) => Promise<Response>;
+
+/**
+ * What polaris hands a driver for one call.
+ *
+ * A driver sends every HTTP request through `fetch` and passes it `signal`:
+ * that is how the deadline, the response size bound and the caller's
+ * cancellation reach the wire.
+ */
+export interface DriverCall {
+	readonly fetch: Transport;
+	readonly signal: AbortSignal;
+	/**
+	 * A key for this call only (an account's own key), to use instead of the
+	 * configured one. polaris keeps it out of the errors it raises.
+	 */
+	readonly apiKey: string | undefined;
+}
+
+/** The request features a driver can serve. */
+export interface DriverFeatures {
+	readonly tools: boolean;
+	readonly structuredOutput: boolean;
+	readonly images: boolean;
+}
+
+/**
+ * A provider, as polaris drives it. Implement `stream` and `embed` only when
+ * the provider has them: polaris answers a call to a missing one with
+ * `E_POLARIS_UNSUPPORTED` before anything is sent.
+ */
+export interface PolarisDriver {
+	/** The provider's name, carried by every response (`anthropic`, `openai-compatible`…). */
+	readonly provider: string;
+	readonly features: DriverFeatures;
+	chat(request: ChatRequest, call: DriverCall): Promise<ChatResponse>;
+	stream?(request: ChatRequest, call: DriverCall): AsyncIterable<StreamEvent>;
+	embed?(request: EmbedRequest, call: DriverCall): Promise<EmbedResponse>;
+}
+
+/** Builds a driver the first time its provider is used. */
+export type ProviderFactory = () => PolarisDriver;
+
+/** Bounds every provider call. */
+export interface PolarisOptions {
+	/** Deadline for one call, streams included, in ms. Default 600 000 (10 minutes). */
+	readonly timeout?: number;
+	/** Largest response body accepted from a provider, in bytes. Default 32 MiB. */
+	readonly maxResponseBytes?: number;
+	/** The `fetch` every call goes through. Default: the global `fetch`. */
+	readonly fetch?: Transport;
+}
+
+export interface PolarisConfig<
+	KnownProviders extends Record<string, ProviderFactory>,
+> extends PolarisOptions {
+	/** The provider `use()` returns when given no name. */
+	readonly default?: keyof KnownProviders & string;
+	readonly providers: KnownProviders;
+}
+
+/**
+ * The providers an application declared, by name. Empty until the
+ * application augments it with {@link InferProviders}.
+ */
+// biome-ignore lint/suspicious/noEmptyInterface: an application extends this interface by declaration merging; a type alias cannot be merged.
+export interface ProvidersList {}
+
+/** The providers a config declares, to augment {@link ProvidersList} with. */
+export type InferProviders<
+	T extends { readonly providers: Record<string, ProviderFactory> },
+> = T["providers"];

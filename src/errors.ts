@@ -1,0 +1,82 @@
+/**
+ * The errors of polaris, one class per code. An application tests
+ * `error.code` or `error instanceof errors.E_POLARIS_…`.
+ */
+
+import { createError } from "@c9up/flare";
+
+/** `@c9up/polaris/services/main` was used before `PolarisProvider.boot()` ran. */
+export const E_POLARIS_NOT_BOOTED = createError(
+	"[polaris] used before PolarisProvider.boot() ran. Check that `@c9up/polaris/provider` is listed in your reamrc.ts providers.",
+	"E_POLARIS_NOT_BOOTED",
+);
+
+/** The application has no `polaris` config. */
+export const E_POLARIS_MISSING_CONFIG = createError(
+	"[polaris] no `polaris` config was found. Add config/polaris.ts exporting defineConfig({ default, providers }).",
+	"E_POLARIS_MISSING_CONFIG",
+);
+
+/** A config value or a call option is out of range. */
+export const E_POLARIS_INVALID_CONFIG = createError<[string]>(
+	"[polaris] invalid config: %s",
+	"E_POLARIS_INVALID_CONFIG",
+);
+
+/** `use()` was called with no name and the config sets no `default`. */
+export const E_POLARIS_NO_DEFAULT_PROVIDER = createError(
+	"[polaris] use() was called without a provider name, and the config sets no `default`.",
+	"E_POLARIS_NO_DEFAULT_PROVIDER",
+);
+
+/** `use(name)` names a provider the config does not declare. */
+export const E_POLARIS_UNKNOWN_PROVIDER = createError<[string, string]>(
+	"[polaris] the provider '%s' is not declared in config.providers. %s",
+	"E_POLARIS_UNKNOWN_PROVIDER",
+);
+
+/** A request is malformed (no messages, a bad token limit…). */
+export const E_POLARIS_INVALID_REQUEST = createError<[string]>(
+	"[polaris] invalid request: %s",
+	"E_POLARIS_INVALID_REQUEST",
+);
+
+/** The provider cannot serve what the request asks for. Nothing was sent. */
+export const E_POLARIS_UNSUPPORTED = createError<[string, string]>(
+	"[polaris] the provider '%s' does not support %s.",
+	"E_POLARIS_UNSUPPORTED",
+);
+
+/** The call did not finish within its deadline. */
+export const E_POLARIS_TIMEOUT = createError<[number]>(
+	"[polaris] the provider call did not finish within %d ms.",
+	"E_POLARIS_TIMEOUT",
+);
+
+/** The provider sent a body larger than `maxResponseBytes`. */
+export const E_POLARIS_RESPONSE_TOO_LARGE = createError<[number]>(
+	"[polaris] the provider's response is larger than %d bytes.",
+	"E_POLARIS_RESPONSE_TOO_LARGE",
+);
+
+/** A stream ended without its final `done` event. */
+export const E_POLARIS_STREAM_INCOMPLETE = createError<[string]>(
+	"[polaris] the stream from '%s' ended before its final response.",
+	"E_POLARIS_STREAM_INCOMPLETE",
+);
+
+/** A driver returned something that breaks the contract (wrong vector count…). */
+export const E_POLARIS_INVALID_RESPONSE = createError<[string, string]>(
+	"[polaris] the provider '%s' returned an invalid response: %s",
+	"E_POLARIS_INVALID_RESPONSE",
+);
+
+/**
+ * A provider call failed, and its error mentioned a key given for that call.
+ * The message is the original one with the key replaced, and the original
+ * error is not attached.
+ */
+export const E_POLARIS_PROVIDER_FAILED = createError<[string, string]>(
+	"[polaris] the call to '%s' failed: %s",
+	"E_POLARIS_PROVIDER_FAILED",
+);

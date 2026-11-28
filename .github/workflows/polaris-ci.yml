@@ -1,0 +1,303 @@
+name: polaris-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      confirm_overwrite:
+        description: 'Type YES to publish a version LOWER than the one on npm (a backport to an older line). It goes out under the backport dist-tag, so latest does not move. A version npm already holds can never be published again: bump it instead.'
+        required: false
+        default: 'no'
+
+permissions:
+  contents: read
+
+concurrency:
+  # Differentiated by event_name so a workflow_dispatch publish run is not
+  # cancelled by a subsequent push to main mid-flight. And a dispatch never
+  # cancels another one: a second "Run workflow" on the same ref used to stop
+  # the first wherever it was, between `npm publish` and the release included,
+  # leaving a version on npm that no rerun could finish (the drift gate then
+  # refuses it as already published). Dispatch runs queue; pushes and pull
+  # requests still supersede each other.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+
+  # Typecheck + lint quality gate — one ubuntu run (no matrix). Mirrors the
+  # aggregate `verify:all` gate at the ream-dev root so a standalone clone of
+  # this package enforces the same bar.
+  quality:
+    name: Typecheck & lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with: { version: 12.21.0 }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      # pnpm reads its settings (seven-day release age, allowed install
+      # scripts) from pnpm-workspace.yaml; .github/pnpm-ci.yaml says why it
+      # is kept there.
+      - run: cp .github/pnpm-ci.yaml pnpm-workspace.yaml
+      - run: pnpm install --no-frozen-lockfile
+      # What this install put on the runner, devDependencies included,
+      # carries no high, critical or unpatched advisory.
+      - run: node .github/scripts/npm-audit.mjs --installed
+      - run: pnpm exec tsc -p tsconfig.build.json --noEmit
+      # The build project excludes `tests`, so a type error in a test file
+      # reached nothing that runs here. `typecheck` is the project that
+      # includes them.
+      - run: pnpm typecheck
+      - run: pnpm lint
+  # polaris is a pure-TS package: no native crate, no cross-compile matrix,
+  # no sibling checkout. A single ubuntu runner builds with tsc and runs the
+  # full vitest suite; provider APIs are stubbed, never called live.
+  build-and-test:
+    name: Build & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with: { version: 12.21.0 }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      # pnpm reads its settings (seven-day release age, allowed install
+      # scripts) from pnpm-workspace.yaml; .github/pnpm-ci.yaml says why it
+      # is kept there.
+      - run: cp .github/pnpm-ci.yaml pnpm-workspace.yaml
+      - name: Install dependencies
+        run: pnpm install --no-frozen-lockfile
+      # What this install put on the runner, devDependencies included,
+      # carries no high, critical or unpatched advisory.
+      - run: node .github/scripts/npm-audit.mjs --installed
+      - name: Build (tsc)
+        run: pnpm build
+      - name: Vitest
+        # With coverage, because the thresholds in vitest.config.ts are only a
+        # gate if something runs them.
+        run: pnpm test:coverage --reporter=default --reporter=json --outputFile=test-results.json
+      # The live-service suites throw on CI when their service is missing, and
+      # this gate also refuses a run where nothing ran or anything did not run
+      # (skipped, todo, pending): a quietly skipped suite tests nothing.
+      - name: Gate — tests ran AND none skipped
+        if: always()
+        run: |
+          if [ ! -f test-results.json ]; then
+            echo "::error::test-results.json not produced — vitest failed before writing"
+            exit 1
+          fi
+          total=$(jq '[.testResults[].assertionResults[]] | length' test-results.json)
+          if [ "$total" -eq 0 ]; then
+            echo "::error::0 tests ran — test discovery is broken"
+            exit 1
+          fi
+          skipped=$(jq '[.testResults[].assertionResults[] | select(.status != "passed" and .status != "failed")] | length' test-results.json)
+          if [ "$skipped" -ne 0 ]; then
+            echo "::error::$skipped tests did not run — a service or its URL is missing"
+            jq -r '.testResults[] | .name as $f | .assertionResults[] | select(.status != "passed" and .status != "failed") | "\($f): \(.fullName)"' test-results.json
+            exit 1
+          fi
+        shell: bash
+
+  npm-audit:
+    name: Advisories (npm, production tree)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      # What a user installs (dependencies and peers, resolved fresh, no
+      # devDependencies) must carry no high or critical advisory and none it
+      # cannot be updated out of. Exceptions: .github/npm-audit-exceptions.json.
+      - run: node .github/scripts/npm-audit.mjs
+
+  # Publish job — gated on workflow_dispatch (manual maintainer trigger) AND
+  # a green build-and-test. Requires NPM_TOKEN secret + a v<MAJOR>.<MINOR>.<PATCH>
+  # tag at HEAD matching package.json. Drift gate refuses a version
+  # npm already holds, and an older one unless `confirm_overwrite=YES` (it
+  # then goes out under the `backport` dist-tag).
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    permissions:
+      # Creating the release needs write; the workflow default is read.
+      contents: write
+      # The OIDC token npm signs the provenance with (and trusted publishing
+      # authenticates with).
+      id-token: write
+    timeout-minutes: 15
+    needs: [quality, build-and-test, npm-audit]
+    if: github.event_name == 'workflow_dispatch'
+    # A publish is a deployment to npm. The environment's protection rules
+    # (required reviewer, deployments from v* tags only) are what stands
+    # between one write-access account and a release, and npm trusted
+    # publishing is bound to this name.
+    environment: npm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with: { version: 12.21.0 }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Verify NPM_TOKEN secret
+        run: |
+          if [ -z "${{ secrets.NPM_TOKEN }}" ]; then
+            echo "::error::NPM_TOKEN secret missing — set in repo settings before manual publish"
+            exit 1
+          fi
+
+      - name: Tag-vs-package.json gate
+        id: tag
+        run: |
+          tag=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1)
+          if [ -z "$tag" ]; then
+            echo "::error::HEAD has no v<MAJOR>.<MINOR>.<PATCH>-shaped tag — refuse to publish from an untagged commit"
+            exit 1
+          fi
+          node_err=$(mktemp)
+          if ! pkg_v=$(node -p "require('./package.json').version" 2>"$node_err"); then
+            echo "::error::Failed to read package.json version: $(cat "$node_err")"
+            rm -f "$node_err"; exit 1
+          fi
+          rm -f "$node_err"
+          if [ -z "$pkg_v" ]; then
+            echo "::error::package.json version field is empty"
+            exit 1
+          fi
+          pkg_tag="v${pkg_v}"
+          if [ "$tag" != "$pkg_tag" ]; then
+            echo "::error::Tag $tag does not match package.json $pkg_tag — refuse to publish from a drifted tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Tag gate passed: $tag == $pkg_tag"
+
+      - name: Drift fail-closed gate
+        id: drift
+        env:
+          CONFIRM_OVERWRITE: ${{ inputs.confirm_overwrite }}
+        run: |
+          node_err=$(mktemp)
+          if ! local_v=$(node -p "require('./package.json').version" 2>"$node_err"); then
+            echo "::error::Failed to read package.json version: $(cat "$node_err")"
+            rm -f "$node_err"; exit 1
+          fi
+          rm -f "$node_err"
+          if [ -z "$local_v" ]; then
+            echo "::error::package.json version field is empty"
+            exit 1
+          fi
+          npm_err=$(mktemp)
+          # `if` form so `set -e` (bash -e) does not abort the step when
+          # `npm view` exits non-zero (e.g. E404 on a first publish) — a bare
+          # assignment would die before `status=$?` and skip the E404 path.
+          if npm_v=$(npm view --fetch-timeout=30000 @c9up/polaris version 2>"$npm_err"); then
+            status=0
+          else
+            status=$?
+          fi
+          err=$(cat "$npm_err"); rm -f "$npm_err"
+          if [ "$status" -ne 0 ]; then
+            if echo "$err" | grep -qE 'E404|404 Not Found'; then
+              npm_v=""
+              echo "Drift gate: package not yet on registry — first-publish path"
+            else
+              echo "::error::Cannot reach npm registry — refuse to publish without a verified registry version. Output: $err"
+              exit 1
+            fi
+          fi
+          if [ -z "$npm_v" ]; then
+            echo "Drift gate passed: first publish of @c9up/polaris (local $local_v)"
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          highest=$(printf '%s\n%s\n' "$npm_v" "$local_v" | sort -V | tail -1)
+          if [ "$local_v" = "$npm_v" ]; then
+            # npm refuses a version it already holds (and one unpublished less than
+            # 24 h ago), whatever this gate says, so no input can make this path
+            # publish: it used to be let through on confirm_overwrite=YES and failed
+            # one step later with E403.
+            echo "::error::Local version $local_v is already on npm, which never accepts a version twice — bump package.json"
+            exit 1
+          elif [ "$highest" = "$npm_v" ]; then
+            if [ "$CONFIRM_OVERWRITE" != "YES" ]; then
+              echo "::error::Registry version $npm_v is newer than local $local_v — refuse to publish an older version without confirm_overwrite=YES"
+              exit 1
+            fi
+            # An older number published as `latest` would move every fresh install
+            # back to it; a backport goes out under its own dist-tag instead.
+            echo "Override accepted: publishing $local_v under the 'backport' dist-tag; latest stays $npm_v"
+            echo "dist_tag=backport" >> "$GITHUB_OUTPUT"
+          else
+            echo "Drift gate passed: local $local_v > registry $npm_v"
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      # pnpm reads its settings (seven-day release age, allowed install
+      # scripts) from pnpm-workspace.yaml; .github/pnpm-ci.yaml says why it
+      # is kept there.
+      - run: cp .github/pnpm-ci.yaml pnpm-workspace.yaml
+      - run: pnpm install --no-frozen-lockfile
+      # What this install put on the runner, devDependencies included,
+      # carries no high, critical or unpatched advisory.
+      - run: node .github/scripts/npm-audit.mjs --installed
+      - run: pnpm build
+      # --provenance signs the tarball with this run's OIDC identity, so every
+      # version can be traced to the commit and the workflow run that built it,
+      # and the same files published from a laptop are told apart. --tag is the
+      # drift gate's answer: `latest`, or `backport` for an older line.
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ steps.drift.outputs.dist_tag }}
+        run: |
+          if [ -z "$DIST_TAG" ]; then
+            echo "::error::the drift gate produced no dist-tag — refuse to publish"
+            exit 1
+          fi
+          pnpm publish --access public --no-git-checks --provenance --tag "$DIST_TAG"
+      - name: Create the GitHub release
+        # Notes from the commits this tag contains. Without it a published
+        # version arrives with no explanation of what changed, and the only way
+        # to find out is to read a diff.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The tag the gate read off HEAD. `GITHUB_REF_NAME` is the branch on a
+          # dispatch from main, so the `refs/tags/main` lookup failed and the
+          # step exited 0 having created nothing: a version on npm, no notes.
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${TAG}"
+          if [ -z "$tag" ]; then
+            echo "::error::the tag gate produced no tag — cannot create a release"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "::error::${tag} is not in this checkout - refusing to guess the notes range"
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::notice::release $tag already exists - leaving it alone"
+            exit 0
+          fi
+          prev="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
+          range="${tag}"
+          [ -n "$prev" ] && range="${prev}..${tag}"
+          notes="$(git log "$range" --no-merges --format='### %s%n%n%b%n' \
+            | grep -vE '^### [a-z0-9@/.-]+ [0-9]+\.[0-9]+\.[0-9]+$' || true)"
+          [ -z "${notes// }" ] && notes="_Version bump only - no behavioural change._"
+          [ -n "$prev" ] && notes="${notes}"$'\n\n---\n\n'"Changes since \`${prev}\`."
+          printf '%s\n' "$notes" | gh release create "$tag" --title "$tag" --notes-file -

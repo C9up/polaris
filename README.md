@@ -1,0 +1,176 @@
+# @c9up/polaris
+
+One API for language models, whatever the provider. Your application sends a
+request and reads a reply the same way, whether it talks to Claude, to an
+OpenAI-compatible endpoint or to a model running on your own server.
+Switching provider is a config change.
+
+This version ships the manager, the request and response shapes, and the
+contract a provider driver implements. The Anthropic and OpenAI-compatible
+drivers are not in it yet.
+
+## Install
+
+```sh
+pnpm add @c9up/polaris
+```
+
+Register the provider in `reamrc.ts`:
+
+```ts
+providers: [() => import('@c9up/polaris/provider')]
+```
+
+## Configure
+
+`config/polaris.ts` declares the providers by name and picks a default:
+
+```ts
+import { defineConfig, type InferProviders } from '@c9up/polaris'
+
+const polarisConfig = defineConfig({
+  default: 'main',
+  providers: {
+    main: () => myDriver({ apiKey: env.get('LLM_API_KEY') }),
+  },
+  // Optional bounds, applied to every call:
+  timeout: 600_000, // ms, per call, streams included
+  maxResponseBytes: 32 * 1024 * 1024,
+})
+
+export default polarisConfig
+
+declare module '@c9up/polaris/types' {
+  interface ProvidersList extends InferProviders<typeof polarisConfig> {}
+}
+```
+
+The `declare module` block makes `polaris.use('main')` type-checked: a name
+that is not in `providers` does not compile.
+
+## Send a request
+
+```ts
+import polaris from '@c9up/polaris/services/main'
+
+const reply = await polaris.use('main').chat({
+  system: 'Answer in one sentence.',
+  messages: [{ role: 'user', content: 'What is a cross-border commuter?' }],
+})
+
+reply.text // the reply's text
+reply.toolCalls // the tools the model asks to run
+reply.stopReason // 'end', 'max_tokens', 'tool_use', 'refusal'…
+reply.usage // input, output and cache tokens
+```
+
+`polaris.chat()` without `use()` goes to the default provider.
+
+### Stream a reply
+
+```ts
+for await (const event of polaris.stream({ messages })) {
+  if (event.type === 'text') process.stdout.write(event.text)
+  if (event.type === 'done') console.log(event.response.usage)
+}
+```
+
+The stream ends with one `done` event holding the whole response. Leaving the
+loop early cancels the request to the provider.
+
+### Embeddings
+
+```ts
+const { vectors, dimensions } = await polaris.embed({ inputs: ['first text', 'second text'] })
+```
+
+One `Float32Array` per input, in input order.
+
+## A key per call
+
+When each account brings its own provider key, pass it with the call:
+
+```ts
+await polaris.use('main').chat(request, { apiKey: account.llmKey })
+```
+
+It replaces the configured key for that call only. If the provider's error
+mentions the key, polaris replaces the error with `E_POLARIS_PROVIDER_FAILED`,
+whose message has the key taken out and which keeps no reference to the
+original error.
+
+## Limits and cancellation
+
+Every call runs under a deadline (`timeout`, overridable per call) and reads at
+most `maxResponseBytes` from the provider. Pass `signal` to cancel a call:
+
+```ts
+await polaris.chat(request, { signal: AbortSignal.timeout(5_000) })
+```
+
+A call that runs out of time raises `E_POLARIS_TIMEOUT`. A call cancelled by
+your signal rejects with your signal's reason.
+
+## Checked before sending
+
+polaris checks a request against what the provider supports before anything
+leaves the server. Asking a provider for something it cannot do raises
+`E_POLARIS_UNSUPPORTED` the same way on every provider: tools, structured
+output, images, streaming or embeddings.
+
+## Write a driver
+
+A driver is an object with a provider name, the features it supports and a
+`chat()` method. `stream()` and `embed()` are optional.
+
+```ts
+import { createResponse, type PolarisDriver } from '@c9up/polaris'
+
+export function myDriver(options: { apiKey: string }): PolarisDriver {
+  return {
+    provider: 'my-provider',
+    features: { tools: false, structuredOutput: false, images: false },
+    async chat(request, call) {
+      const response = await call.fetch('https://llm.example/v1/chat', {
+        method: 'POST',
+        signal: call.signal,
+        headers: { authorization: `Bearer ${call.apiKey ?? options.apiKey}` },
+        body: JSON.stringify({ messages: request.messages }),
+      })
+      const body = await response.json()
+      return createResponse({
+        id: body.id,
+        provider: 'my-provider',
+        model: body.model,
+        content: [{ type: 'text', text: body.text }],
+        stopReason: 'end',
+        usage: { inputTokens: body.input_tokens, outputTokens: body.output_tokens },
+      })
+    },
+  }
+}
+```
+
+Send every HTTP request through `call.fetch` with `call.signal`: that is how
+the deadline, the size limit and cancellation reach the network.
+
+## Errors
+
+| Code | When |
+|---|---|
+| `E_POLARIS_MISSING_CONFIG` | The application has no `polaris` config. |
+| `E_POLARIS_INVALID_CONFIG` | A config value or a call option is out of range. |
+| `E_POLARIS_NO_DEFAULT_PROVIDER` | `use()` without a name, and no `default`. |
+| `E_POLARIS_UNKNOWN_PROVIDER` | `use(name)` names an undeclared provider. |
+| `E_POLARIS_INVALID_REQUEST` | No messages, a bad token limit, two tools with one name… |
+| `E_POLARIS_UNSUPPORTED` | The provider cannot serve what the request asks for. |
+| `E_POLARIS_TIMEOUT` | The call ran past its deadline. |
+| `E_POLARIS_RESPONSE_TOO_LARGE` | The provider sent more than `maxResponseBytes`. |
+| `E_POLARIS_STREAM_INCOMPLETE` | A stream ended without its final response. |
+| `E_POLARIS_INVALID_RESPONSE` | A driver broke the contract (wrong number of vectors…). |
+| `E_POLARIS_PROVIDER_FAILED` | A provider error mentioned the call's key; the key is removed. |
+| `E_POLARIS_NOT_BOOTED` | `services/main` was used before the provider booted. |
+
+## License
+
+MIT
