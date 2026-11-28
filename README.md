@@ -81,6 +81,38 @@ for await (const event of polaris.stream({ messages })) {
 The stream ends with one `done` event holding the whole response. Leaving the
 loop early cancels the request to the provider.
 
+### Stream a reply to the browser
+
+In a ream route, answer with an SSE stream and hand it to `streamTo()`:
+
+```ts
+router.post('/chat', async ({ request, response }) => {
+  const sse = await response.sse()
+  void polaris.use('claude').streamTo(sse, { messages: request.input('messages') }).then((outcome) => {
+    if (outcome.status === 'failed') logger.error(outcome.error)
+  })
+})
+```
+
+Do not `await` it: ream starts sending the response once the handler has
+returned, so an awaited stream would reach the browser all at once, at the end.
+`streamTo()` never rejects; how it ended is in its result (`done`,
+`client_left` or `failed`).
+
+The browser receives named events: `text` and `reasoning` (`{ text }`),
+`tool_call` (`{ id, name, input }`), then `done` (`{ id, provider, model, text,
+stopReason, usage }`), after which the stream ends. `{ prefix: 'polaris.' }`
+names them `polaris.text` and so on. When the browser leaves, the request to
+the provider is cancelled, and you stop paying for a reply nobody reads. A
+failure sends `error` with the polaris code only (`{ code: 'E_POLARIS_RATE_LIMITED' }`,
+or `null` for another error): a message can carry details the page must not see.
+
+The stream of the request is what carries the reply, rather than a relay
+channel: it belongs to the one client waiting, and its close tells for sure
+that the client left, even with several instances. To show the same reply to
+other people as well (a consultant following the conversation), broadcast the
+events on a relay channel next to it.
+
 ### Embeddings
 
 ```ts

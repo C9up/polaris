@@ -10,6 +10,12 @@ import { type ExtractRequest, type ExtractResult, extract } from "./extract.js";
 import { scrub } from "./redact.js";
 import { addUsage, NO_USAGE } from "./response.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
+import {
+	ClientLeft,
+	pipeToSse,
+	type SseSink,
+	type StreamToResult,
+} from "./sse.js";
 import { type PolarisTool, runToolCalls, tooManySteps } from "./tools.js";
 import { boundFetch, untilAborted } from "./transport.js";
 import type {
@@ -67,6 +73,11 @@ export interface RunResult {
 }
 
 const DEFAULT_MAX_STEPS = 8;
+
+export interface StreamToOptions extends CallOptions {
+	/** Put before every event name: `polaris.` sends `polaris.text`… Default none. */
+	readonly prefix?: string;
+}
 
 export interface ExtractOptions extends CallOptions {
 	/** Requests sent again after an answer that failed the schema. Default 1. */
@@ -276,6 +287,43 @@ export class PolarisClient {
 			retries,
 			{ ...this.#driver.features, provider: this.#driver.provider },
 			(chat) => this.chat(chat, options),
+		);
+	}
+
+	/**
+	 * Stream a reply to the browser over an SSE stream, `ctx.response.sse()`
+	 * in a ream route. Each event goes out named `text`, `reasoning`,
+	 * `tool_call`, then `done`, and the stream is ended. When the client
+	 * leaves, the provider request is cancelled. A failure sends an `error`
+	 * event carrying only its polaris code. It never rejects: the outcome is
+	 * in the result.
+	 *
+	 * In a ream route, do not await it: ream starts sending the response once
+	 * the handler has returned, so an awaited stream would reach the client
+	 * all at once at the end.
+	 *
+	 *   router.post('/chat', async ({ response }) => {
+	 *     const sse = await response.sse()
+	 *     void polaris.use('claude').streamTo(sse, { messages }).then(logOutcome)
+	 *   })
+	 */
+	async streamTo(
+		sink: SseSink,
+		request: ChatRequest,
+		options: StreamToOptions = {},
+	): Promise<StreamToResult> {
+		const leave = new AbortController();
+		sink.onClose(() => {
+			if (!leave.signal.aborted) leave.abort(new ClientLeft());
+		});
+		const signal = options.signal
+			? AbortSignal.any([options.signal, leave.signal])
+			: leave.signal;
+		return pipeToSse(
+			this.stream(request, { ...options, signal }),
+			sink,
+			leave,
+			options.prefix ?? "",
 		);
 	}
 

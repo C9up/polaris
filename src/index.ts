@@ -20,6 +20,7 @@ export {
 	type RunOptions,
 	type RunRequest,
 	type RunResult,
+	type StreamToOptions,
 } from "./PolarisClient.js";
 export {
 	type AnthropicConfig,
@@ -38,6 +39,12 @@ export type {
 	SchemaResult,
 	StandardSchema,
 } from "./schema.js";
+export {
+	ClientLeft,
+	type DoneEventData,
+	type SseSink,
+	type StreamToResult,
+} from "./sse.js";
 export {
 	defineTool,
 	type PolarisTool,

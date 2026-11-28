@@ -14,8 +14,10 @@ import {
 	type RunOptions,
 	type RunRequest,
 	type RunResult,
+	type StreamToOptions,
 } from "./PolarisClient.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
+import type { SseSink, StreamToResult } from "./sse.js";
 import type {
 	ChatRequest,
 	ChatResponse,
@@ -180,6 +182,15 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 	/** `use().run()`: the default provider. */
 	run(request: RunRequest, options?: RunOptions): Promise<RunResult> {
 		return this.use().run(request, options);
+	}
+
+	/** `use().streamTo()`: the default provider. */
+	streamTo(
+		sink: SseSink,
+		request: ChatRequest,
+		options?: StreamToOptions,
+	): Promise<StreamToResult> {
+		return this.use().streamTo(sink, request, options);
 	}
 
 	/** `use().extract()`: the default provider. */
