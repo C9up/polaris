@@ -1,0 +1,780 @@
+/**
+ * The OpenAI-compatible driver: every endpoint that speaks OpenAI's chat
+ * completions API (Groq, Cloudflare Workers AI, Infomaniak, a local Ollama,
+ * OpenAI itself), over plain `fetch`.
+ *
+ * What a given model can do varies from one service to the next, so the
+ * provider config declares it; polaris refuses the rest before sending.
+ */
+
+import {
+	E_POLARIS_INVALID_CONFIG,
+	E_POLARIS_INVALID_REQUEST,
+	E_POLARIS_INVALID_RESPONSE,
+	E_POLARIS_PROVIDER_UNAVAILABLE,
+	E_POLARIS_PROVIDER_UNREACHABLE,
+	E_POLARIS_STREAM_INCOMPLETE,
+} from "../errors.js";
+import { createResponse } from "../response.js";
+import type {
+	AssistantPart,
+	ChatRequest,
+	ChatResponse,
+	DriverCall,
+	DriverFeatures,
+	EmbedRequest,
+	EmbedResponse,
+	Message,
+	PolarisDriver,
+	ProviderFactory,
+	StopReason,
+	StreamEvent,
+	ToolCallPart,
+	Usage,
+	UserPart,
+} from "../types.js";
+import { errorForStatus } from "./status.js";
+
+const DEFAULT_NAME = "openai-compatible";
+const DEFAULT_MAX_TOKENS = 16_000;
+/** Statuses worth sending again besides 5xx: timeout, conflict, rate limit, Groq's capacity. */
+const RETRYABLE = new Set([408, 409, 429, 498]);
+const MAX_RETRY_DELAY = 60_000;
+const BASE_RETRY_DELAY = 500;
+
+export interface OpenAICompatibleConfig {
+	/** The API's base URL, up to and including `/v1`: `http://localhost:11434/v1`. */
+	readonly baseURL: string;
+	/** The chat model every request uses unless it names another. */
+	readonly model: string;
+	/** Sent as a bearer token. Leave it out for a local server that needs none. */
+	readonly apiKey?: string;
+	/**
+	 * The provider's name in responses and in `providerOptions` (`groq`,
+	 * `ollama`…). Default `openai-compatible`.
+	 */
+	readonly name?: string;
+	/** The embedding model. Without it, the provider does not embed. */
+	readonly embeddingModel?: string;
+	/**
+	 * What the model supports. Default: tools and structured output on,
+	 * images off. Declare what your model does, and polaris refuses the rest
+	 * before sending.
+	 */
+	readonly features?: Partial<DriverFeatures>;
+	/** Output limit when a request sets none. Default 16 000. */
+	readonly maxTokens?: number;
+	/**
+	 * The field the output limit is sent in. Default `max_tokens`, which Ollama
+	 * and Workers AI read; Infomaniak reads only `max_completion_tokens`.
+	 */
+	readonly maxTokensField?: "max_tokens" | "max_completion_tokens";
+	/**
+	 * Ask a stream for its token usage (`stream_options.include_usage`).
+	 * Default true; turn it off for a service that rejects the field.
+	 */
+	readonly streamUsage?: boolean;
+	/** Retries of a rate-limited, overloaded or failed request. Default 2. */
+	readonly maxRetries?: number;
+	/** Further headers sent with every request. */
+	readonly headers?: Readonly<Record<string, string>>;
+}
+
+/** A provider factory for an OpenAI-compatible endpoint. */
+export function openaiCompatible(
+	config: OpenAICompatibleConfig,
+): ProviderFactory {
+	return () => new OpenAICompatibleDriver(config);
+}
+
+interface PartialCall {
+	id: string;
+	name: string;
+	arguments: string;
+}
+
+interface StreamState {
+	id: string;
+	model: string;
+	text: string;
+	reasoning: string;
+	calls: Map<number, PartialCall>;
+	finish: string | undefined;
+	usage: Usage | undefined;
+	done: boolean;
+}
+
+class OpenAICompatibleDriver implements PolarisDriver {
+	readonly provider: string;
+	readonly features: DriverFeatures;
+	readonly embed?: (
+		request: EmbedRequest,
+		call: DriverCall,
+	) => Promise<EmbedResponse>;
+	readonly #config: OpenAICompatibleConfig;
+	readonly #base: string;
+
+	constructor(config: OpenAICompatibleConfig) {
+		const base = typeof config.baseURL === "string" ? config.baseURL : "";
+		if (!URL.canParse(base) || !/^https?:$/.test(new URL(base).protocol)) {
+			throw new E_POLARIS_INVALID_CONFIG([
+				"the OpenAI-compatible driver needs a `baseURL` starting with http:// or https://",
+			]);
+		}
+		if (typeof config.model !== "string" || config.model.trim() === "") {
+			throw new E_POLARIS_INVALID_CONFIG([
+				"the OpenAI-compatible driver needs a `model`",
+			]);
+		}
+		if (config.maxTokens !== undefined && !isCount(config.maxTokens)) {
+			throw new E_POLARIS_INVALID_CONFIG([
+				"the OpenAI-compatible driver's `maxTokens` must be a positive integer",
+			]);
+		}
+		if (
+			config.maxRetries !== undefined &&
+			!(Number.isInteger(config.maxRetries) && config.maxRetries >= 0)
+		) {
+			throw new E_POLARIS_INVALID_CONFIG([
+				"the OpenAI-compatible driver's `maxRetries` must be an integer, 0 or more",
+			]);
+		}
+		this.#config = config;
+		this.#base = base.replace(/\/+$/, "");
+		this.provider = config.name ?? DEFAULT_NAME;
+		this.features = {
+			tools: true,
+			structuredOutput: true,
+			images: false,
+			...config.features,
+		};
+		const embeddingModel = config.embeddingModel;
+		if (embeddingModel !== undefined) {
+			this.embed = (request, call) =>
+				this.#embed(embeddingModel, request, call);
+		}
+	}
+
+	async chat(request: ChatRequest, call: DriverCall): Promise<ChatResponse> {
+		const response = await this.#post(
+			"/chat/completions",
+			this.#body(request, false),
+			call,
+		);
+		const body = parseJson(await response.text(), this.provider);
+		return this.#toResponse(body, request);
+	}
+
+	async *stream(
+		request: ChatRequest,
+		call: DriverCall,
+	): AsyncGenerator<StreamEvent, void, undefined> {
+		const response = await this.#post(
+			"/chat/completions",
+			this.#body(request, true),
+			call,
+		);
+		if (response.body === null) {
+			throw new E_POLARIS_STREAM_INCOMPLETE([this.provider]);
+		}
+
+		const state: StreamState = {
+			id: "",
+			model: "",
+			text: "",
+			reasoning: "",
+			calls: new Map(),
+			finish: undefined,
+			usage: undefined,
+			done: false,
+		};
+		for await (const data of serverSentData(response.body)) {
+			if (data === "[DONE]") {
+				state.done = true;
+				break;
+			}
+			yield* this.#readChunk(parseJson(data, this.provider), state);
+		}
+		if (!state.done && state.finish === undefined) {
+			throw new E_POLARIS_STREAM_INCOMPLETE([this.provider]);
+		}
+
+		const calls = [...state.calls.entries()]
+			.sort(([a], [b]) => a - b)
+			.map(([, partial]) => toToolCall(partial));
+		for (const toolCall of calls) yield { type: "tool_call", call: toolCall };
+
+		yield {
+			type: "done",
+			response: createResponse({
+				id: state.id,
+				provider: this.provider,
+				model: state.model || (request.model ?? this.#config.model),
+				content: assistantContent(state.reasoning, state.text, calls),
+				stopReason: toStopReason(state.finish, calls.length > 0),
+				usage: state.usage,
+			}),
+		};
+	}
+
+	*#readChunk(
+		chunk: Record<string, unknown>,
+		state: StreamState,
+	): Generator<StreamEvent> {
+		// Ollama reports an error met mid-stream in a data line, under a 200.
+		if (chunk.error !== undefined) {
+			throw new E_POLARIS_PROVIDER_UNAVAILABLE([
+				this.provider,
+				errorMessage(chunk) ?? "the stream reported an error",
+			]);
+		}
+		if (typeof chunk.id === "string") state.id = chunk.id;
+		if (typeof chunk.model === "string") state.model = chunk.model;
+		if (isRecord(chunk.usage)) state.usage = toUsage(chunk.usage);
+
+		const choice = first(chunk.choices);
+		if (choice === undefined) return;
+		if (typeof choice.finish_reason === "string") {
+			state.finish = choice.finish_reason;
+		}
+		const delta = isRecord(choice.delta) ? choice.delta : {};
+		const reasoning = reasoningOf(delta);
+		if (reasoning !== "") {
+			state.reasoning += reasoning;
+			yield { type: "reasoning", text: reasoning };
+		}
+		if (typeof delta.content === "string" && delta.content !== "") {
+			state.text += delta.content;
+			yield { type: "text", text: delta.content };
+		}
+		// A tool call arrives in fragments, joined by their `index`.
+		for (const fragment of list(delta.tool_calls)) {
+			if (!isRecord(fragment)) continue;
+			const index = typeof fragment.index === "number" ? fragment.index : 0;
+			const partial = state.calls.get(index) ?? {
+				id: "",
+				name: "",
+				arguments: "",
+			};
+			if (typeof fragment.id === "string") partial.id = fragment.id;
+			const fn = isRecord(fragment.function) ? fragment.function : {};
+			if (typeof fn.name === "string") partial.name += fn.name;
+			if (typeof fn.arguments === "string") partial.arguments += fn.arguments;
+			state.calls.set(index, partial);
+		}
+	}
+
+	async #embed(
+		defaultModel: string,
+		request: EmbedRequest,
+		call: DriverCall,
+	): Promise<EmbedResponse> {
+		const response = await this.#post(
+			"/embeddings",
+			{
+				model: request.model ?? defaultModel,
+				input: [...request.inputs],
+				encoding_format: "float",
+				...(request.dimensions !== undefined
+					? { dimensions: request.dimensions }
+					: {}),
+			},
+			call,
+		);
+		const body = parseJson(await response.text(), this.provider);
+		const rows = list(body.data)
+			.filter(isRecord)
+			.map((row, position) => ({
+				index: typeof row.index === "number" ? row.index : position,
+				embedding: list(row.embedding),
+			}))
+			.sort((a, b) => a.index - b.index);
+		const vectors = rows.map((row) => {
+			const numbers = row.embedding.filter(
+				(value): value is number => typeof value === "number",
+			);
+			if (numbers.length !== row.embedding.length) {
+				throw new E_POLARIS_INVALID_RESPONSE([
+					this.provider,
+					"an embedding holds something other than numbers",
+				]);
+			}
+			return Float32Array.from(numbers);
+		});
+		const usage = isRecord(body.usage) ? body.usage : {};
+		return {
+			provider: this.provider,
+			model:
+				typeof body.model === "string"
+					? body.model
+					: (request.model ?? defaultModel),
+			dimensions: vectors[0]?.length ?? 0,
+			vectors,
+			usage: { inputTokens: count(usage.prompt_tokens) },
+		};
+	}
+
+	#body(request: ChatRequest, streaming: boolean): Record<string, unknown> {
+		const config = this.#config;
+		const tools = request.tools ?? [];
+		const output = request.output;
+		return {
+			...providerOptions(request, this.provider),
+			model: request.model ?? config.model,
+			messages: toMessages(request),
+			[config.maxTokensField ?? "max_tokens"]:
+				request.maxTokens ?? config.maxTokens ?? DEFAULT_MAX_TOKENS,
+			// Sent either way: Infomaniak streams unless told not to.
+			stream: streaming,
+			...(streaming && config.streamUsage !== false
+				? { stream_options: { include_usage: true } }
+				: {}),
+			...(tools.length > 0
+				? {
+						tools: tools.map((tool) => ({
+							type: "function",
+							function: {
+								name: tool.name,
+								description: tool.description,
+								parameters: tool.inputSchema,
+							},
+						})),
+					}
+				: {}),
+			...(request.toolChoice !== undefined
+				? { tool_choice: request.toolChoice }
+				: {}),
+			...(request.stopSequences !== undefined
+				? { stop: [...request.stopSequences] }
+				: {}),
+			...(request.effort !== undefined
+				? { reasoning_effort: request.effort }
+				: {}),
+			...(output !== undefined
+				? {
+						response_format: {
+							type: "json_schema",
+							json_schema: {
+								name: output.name,
+								schema: output.schema,
+								...(output.description !== undefined
+									? { description: output.description }
+									: {}),
+							},
+						},
+					}
+				: {}),
+		};
+	}
+
+	/**
+	 * POST `body`, retrying what is worth retrying, and hand back the first
+	 * successful response. Every failure past the retries is a polaris error.
+	 */
+	async #post(
+		path: string,
+		body: Record<string, unknown>,
+		call: DriverCall,
+	): Promise<Response> {
+		const config = this.#config;
+		const apiKey = call.apiKey ?? config.apiKey;
+		const headers: Record<string, string> = {
+			...config.headers,
+			"content-type": "application/json",
+			accept: "application/json",
+			...(apiKey !== undefined ? { authorization: `Bearer ${apiKey}` } : {}),
+		};
+		const retries = config.maxRetries ?? 2;
+
+		for (let attempt = 0; ; attempt++) {
+			let response: Response;
+			try {
+				response = await call.fetch(`${this.#base}${path}`, {
+					method: "POST",
+					headers,
+					body: JSON.stringify(body),
+					signal: call.signal,
+				});
+			} catch (error) {
+				if (call.signal.aborted || isPolarisError(error)) throw error;
+				if (attempt < retries) {
+					await sleep(backoff(attempt, undefined), call.signal);
+					continue;
+				}
+				throw new E_POLARIS_PROVIDER_UNREACHABLE(
+					[
+						this.provider,
+						error instanceof Error ? error.message : String(error),
+					],
+					{ cause: error },
+				);
+			}
+			if (response.ok) return response;
+
+			const retryable =
+				RETRYABLE.has(response.status) || response.status >= 500;
+			if (retryable && attempt < retries) {
+				await response.body?.cancel().catch(() => undefined);
+				await sleep(backoff(attempt, response.headers), call.signal);
+				continue;
+			}
+			throw await this.#failure(response);
+		}
+	}
+
+	async #failure(response: Response): Promise<Error> {
+		const text = await response.text().catch(() => "");
+		let message: string | undefined;
+		try {
+			const body: unknown = JSON.parse(text);
+			message = isRecord(body) ? errorMessage(body) : undefined;
+		} catch {
+			message = undefined;
+		}
+		const detail = message ?? (text.slice(0, 300) || `HTTP ${response.status}`);
+		const id = response.headers.get("x-request-id");
+		return errorForStatus(
+			this.provider,
+			response.status,
+			id ? `${detail} (request ${id})` : detail,
+		);
+	}
+
+	#toResponse(
+		body: Record<string, unknown>,
+		request: ChatRequest,
+	): ChatResponse {
+		const choice = first(body.choices);
+		const message =
+			choice !== undefined && isRecord(choice.message)
+				? choice.message
+				: undefined;
+		if (message === undefined) {
+			throw new E_POLARIS_INVALID_RESPONSE([
+				this.provider,
+				"the reply has no message",
+			]);
+		}
+		const calls = list(message.tool_calls)
+			.filter(isRecord)
+			.map((raw) => {
+				const fn = isRecord(raw.function) ? raw.function : {};
+				return toToolCall({
+					id: typeof raw.id === "string" ? raw.id : "",
+					name: typeof fn.name === "string" ? fn.name : "",
+					arguments: typeof fn.arguments === "string" ? fn.arguments : "",
+				});
+			});
+		const text = typeof message.content === "string" ? message.content : "";
+		return createResponse({
+			id: typeof body.id === "string" ? body.id : "",
+			provider: this.provider,
+			model:
+				typeof body.model === "string"
+					? body.model
+					: (request.model ?? this.#config.model),
+			content: assistantContent(reasoningOf(message), text, calls),
+			stopReason: toStopReason(
+				typeof choice?.finish_reason === "string"
+					? choice.finish_reason
+					: undefined,
+				calls.length > 0,
+			),
+			usage: isRecord(body.usage) ? toUsage(body.usage) : undefined,
+		});
+	}
+}
+
+/** Reasoning, then text, then tool calls: the order a reply is written in. */
+function assistantContent(
+	reasoning: string,
+	text: string,
+	calls: readonly ToolCallPart[],
+): AssistantPart[] {
+	const content: AssistantPart[] = [];
+	if (reasoning !== "") content.push({ type: "reasoning", text: reasoning });
+	if (text !== "") content.push({ type: "text", text });
+	content.push(...calls);
+	return content;
+}
+
+/** The chat messages, the system prompt first. */
+function toMessages(request: ChatRequest): Record<string, unknown>[] {
+	const out: Record<string, unknown>[] = [];
+	if (request.system !== undefined) {
+		out.push({ role: "system", content: request.system });
+	}
+	for (const message of request.messages) out.push(...toMessage(message));
+	return out;
+}
+
+function toMessage(message: Message): Record<string, unknown>[] {
+	if (message.role === "assistant") {
+		if (typeof message.content === "string") {
+			return [{ role: "assistant", content: message.content }];
+		}
+		// Reasoning and another provider's blocks have no place in this API's
+		// history: it rebuilds nothing from them.
+		const text = message.content
+			.map((part) => (part.type === "text" ? part.text : ""))
+			.join("");
+		const calls = message.content
+			.filter((part): part is ToolCallPart => part.type === "tool_call")
+			.map((part) => ({
+				id: part.id,
+				type: "function",
+				function: {
+					name: part.name,
+					arguments: JSON.stringify(part.input ?? {}),
+				},
+			}));
+		if (text === "" && calls.length === 0) return [];
+		return [
+			{
+				role: "assistant",
+				content: text === "" ? null : text,
+				...(calls.length > 0 ? { tool_calls: calls } : {}),
+			},
+		];
+	}
+
+	if (typeof message.content === "string") {
+		return [{ role: "user", content: message.content }];
+	}
+	// A tool result is a message of its own here, and must follow the
+	// assistant turn that asked for it: results first, then the user's parts.
+	const results = message.content
+		.filter((part) => part.type === "tool_result")
+		.map((part) => ({
+			role: "tool",
+			tool_call_id: part.toolCallId,
+			content: part.content,
+		}));
+	const rest = message.content.filter(
+		(part): part is Exclude<UserPart, { type: "tool_result" }> =>
+			part.type !== "tool_result",
+	);
+	if (rest.length === 0) return results;
+	const content = rest.every((part) => part.type === "text")
+		? rest.map((part) => (part.type === "text" ? part.text : "")).join("\n")
+		: rest.map((part) =>
+				part.type === "text"
+					? { type: "text", text: part.text }
+					: {
+							type: "image_url",
+							image_url: { url: `data:${part.mediaType};base64,${part.data}` },
+						},
+			);
+	return [...results, { role: "user", content }];
+}
+
+function toToolCall(partial: PartialCall): ToolCallPart {
+	let input: unknown = {};
+	if (partial.arguments.trim() !== "") {
+		try {
+			input = JSON.parse(partial.arguments);
+		} catch {
+			// Left as the string the model wrote: the application's validation
+			// refuses it, instead of polaris guessing what was meant.
+			input = partial.arguments;
+		}
+	}
+	return { type: "tool_call", id: partial.id, name: partial.name, input };
+}
+
+/** Reasoning text where each service puts it: Groq and Ollama `reasoning`, Workers AI `reasoning_content`. */
+function reasoningOf(value: Record<string, unknown>): string {
+	if (typeof value.reasoning === "string") return value.reasoning;
+	if (typeof value.reasoning_content === "string") {
+		return value.reasoning_content;
+	}
+	return "";
+}
+
+function toStopReason(
+	reason: string | undefined,
+	hasToolCalls: boolean,
+): StopReason {
+	// Some servers (Ollama) finish a turn that calls tools with `stop`.
+	if (hasToolCalls) return "tool_use";
+	switch (reason) {
+		case "stop":
+			return "end";
+		case "length":
+			return "max_tokens";
+		case "tool_calls":
+		case "function_call":
+			return "tool_use";
+		case "content_filter":
+			return "content_filter";
+		default:
+			return "other";
+	}
+}
+
+function toUsage(usage: Record<string, unknown>): Usage {
+	const details = isRecord(usage.prompt_tokens_details)
+		? usage.prompt_tokens_details
+		: {};
+	return {
+		inputTokens: count(usage.prompt_tokens),
+		outputTokens: count(usage.completion_tokens),
+		cacheReadTokens: count(details.cached_tokens),
+		cacheWriteTokens: 0,
+	};
+}
+
+/**
+ * The message of an error body: OpenAI's `{ error: { message } }`, Ollama's
+ * `{ error: "…" }`, Cloudflare's `{ errors: [{ message }] }`.
+ */
+function errorMessage(body: Record<string, unknown>): string | undefined {
+	if (typeof body.error === "string") return body.error;
+	if (isRecord(body.error) && typeof body.error.message === "string") {
+		return body.error.message;
+	}
+	const firstError = first(body.errors);
+	if (firstError !== undefined && typeof firstError.message === "string") {
+		return firstError.message;
+	}
+	return undefined;
+}
+
+function providerOptions(
+	request: ChatRequest,
+	provider: string,
+): Record<string, unknown> {
+	const value: unknown = request.providerOptions?.[provider];
+	if (value === undefined) return {};
+	if (!isRecord(value)) {
+		throw new E_POLARIS_INVALID_REQUEST([
+			`providerOptions.${provider} must be an object of request fields`,
+		]);
+	}
+	return { ...value };
+}
+
+function parseJson(text: string, provider: string): Record<string, unknown> {
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		throw new E_POLARIS_INVALID_RESPONSE([provider, "the reply is not JSON"]);
+	}
+	if (!isRecord(value)) {
+		throw new E_POLARIS_INVALID_RESPONSE([
+			provider,
+			"the reply is not a JSON object",
+		]);
+	}
+	return value;
+}
+
+/** The `data:` payloads of a server-sent event stream, lines rejoined across chunks. */
+async function* serverSentData(
+	body: ReadableStream<Uint8Array>,
+): AsyncGenerator<string> {
+	const reader = body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	let data: string[] = [];
+	const lines = function* (final: boolean): Generator<string> {
+		let newline = buffer.indexOf("\n");
+		while (newline !== -1) {
+			const line = buffer.slice(0, newline).replace(/\r$/, "");
+			buffer = buffer.slice(newline + 1);
+			if (line === "") {
+				if (data.length > 0) yield data.join("\n");
+				data = [];
+			} else if (line.startsWith("data:")) {
+				data.push(line.slice(5).replace(/^ /, ""));
+			}
+			newline = buffer.indexOf("\n");
+		}
+		if (final) {
+			if (buffer.startsWith("data:"))
+				data.push(buffer.slice(5).replace(/^ /, ""));
+			if (data.length > 0) yield data.join("\n");
+		}
+	};
+	try {
+		while (true) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			yield* lines(false);
+		}
+		buffer += decoder.decode();
+		yield* lines(true);
+	} finally {
+		await reader.cancel().catch(() => undefined);
+	}
+}
+
+/**
+ * How long to wait before attempt `attempt + 1`: what the provider asked for
+ * (`retry-after-ms`, then `retry-after` in seconds or as a date), at most a
+ * minute; otherwise an exponential backoff with jitter.
+ */
+function backoff(attempt: number, headers: Headers | undefined): number {
+	const ms = Number(headers?.get("retry-after-ms"));
+	if (headers?.has("retry-after-ms") && Number.isFinite(ms) && ms >= 0) {
+		return Math.min(ms, MAX_RETRY_DELAY);
+	}
+	const after = headers?.get("retry-after");
+	if (after) {
+		const seconds = Number(after);
+		const wait = Number.isFinite(seconds)
+			? seconds * 1000
+			: Date.parse(after) - Date.now();
+		if (Number.isFinite(wait) && wait >= 0) {
+			return Math.min(wait, MAX_RETRY_DELAY);
+		}
+	}
+	const exponential = BASE_RETRY_DELAY * 2 ** attempt;
+	return Math.min(exponential * (0.75 + Math.random() * 0.5), 8_000);
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal.reason);
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function isPolarisError(error: unknown): boolean {
+	const code: unknown =
+		error instanceof Error ? Reflect.get(error, "code") : undefined;
+	return typeof code === "string" && code.startsWith("E_POLARIS_");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function list(value: unknown): unknown[] {
+	return Array.isArray(value) ? value : [];
+}
+
+function first(value: unknown): Record<string, unknown> | undefined {
+	const head: unknown = list(value)[0];
+	return isRecord(head) ? head : undefined;
+}
+
+function count(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0
+		? value
+		: 0;
+}
+
+function isCount(value: number): boolean {
+	return Number.isInteger(value) && value > 0;
+}

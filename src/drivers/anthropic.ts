@@ -10,16 +10,13 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { BetaMessageStreamParams } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import {
-	E_POLARIS_AUTHENTICATION,
 	E_POLARIS_INVALID_CONFIG,
 	E_POLARIS_INVALID_REQUEST,
-	E_POLARIS_PROVIDER_REJECTED,
-	E_POLARIS_PROVIDER_UNAVAILABLE,
 	E_POLARIS_PROVIDER_UNREACHABLE,
-	E_POLARIS_RATE_LIMITED,
 	E_POLARIS_RESPONSE_TOO_LARGE,
 } from "../errors.js";
 import { MAX_TIMEOUT } from "../PolarisClient.js";
+
 import { createResponse } from "../response.js";
 import type {
 	AssistantPart,
@@ -36,6 +33,7 @@ import type {
 	StreamEvent,
 	ToolCallPart,
 } from "../types.js";
+import { errorForStatus } from "./status.js";
 
 type Sdk = typeof Anthropic;
 /** The request fields shared by a streamed and a one-shot request. */
@@ -449,17 +447,7 @@ function toPolarisError(sdk: Sdk, error: unknown): unknown {
 			error.requestID != null
 				? `${error.message} (request ${error.requestID})`
 				: error.message;
-		const status = error.status ?? 0;
-		const args: [string, string] = [PROVIDER, detail];
-		if (status === 401 || status === 403) {
-			return new E_POLARIS_AUTHENTICATION(args, { cause: error });
-		}
-		if (status === 429)
-			return new E_POLARIS_RATE_LIMITED(args, { cause: error });
-		if (status >= 500) {
-			return new E_POLARIS_PROVIDER_UNAVAILABLE(args, { cause: error });
-		}
-		return new E_POLARIS_PROVIDER_REJECTED(args, { cause: error });
+		return errorForStatus(PROVIDER, error.status ?? 0, detail, error);
 	}
 	return error;
 }

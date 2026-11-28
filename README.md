@@ -5,9 +5,9 @@ request and reads a reply the same way, whether it talks to Claude, to an
 OpenAI-compatible endpoint or to a model running on your own server.
 Switching provider is a config change.
 
-This version ships the manager, the request and response shapes, the contract
-a provider driver implements, and the Anthropic driver. The OpenAI-compatible
-driver is not in it yet.
+It ships two providers: Claude, and every service that speaks OpenAI's chat
+completions API (Groq, Cloudflare Workers AI, Infomaniak, a local Ollama
+server, OpenAI itself).
 
 ## Install
 
@@ -123,6 +123,77 @@ the block Claude sent (`origin`), so a reply passed back in the next request
 reaches Claude exactly as Claude wrote it: Claude rejects a history whose
 reasoning was altered. Blocks with no neutral equivalent, such as the result
 of a server-side tool, come back as `provider` parts for the same reason.
+
+## OpenAI-compatible services
+
+`providers.openaiCompatible()` talks to a service that speaks OpenAI's chat
+completions API. It needs no SDK.
+
+```ts
+providers: {
+  // A local Ollama server: no key, data never leaves the machine.
+  local: providers.openaiCompatible({
+    name: 'ollama',
+    baseURL: 'http://localhost:11434/v1',
+    model: 'qwen3',
+    embeddingModel: 'bge-m3',
+  }),
+  groq: providers.openaiCompatible({
+    name: 'groq',
+    baseURL: 'https://api.groq.com/openai/v1',
+    apiKey: env.get('GROQ_API_KEY'),
+    model: 'openai/gpt-oss-20b',
+  }),
+  workers: providers.openaiCompatible({
+    name: 'workers-ai',
+    baseURL: `https://api.cloudflare.com/client/v4/accounts/${env.get('CF_ACCOUNT_ID')}/ai/v1`,
+    apiKey: env.get('CF_API_TOKEN'),
+    model: '@cf/qwen/qwen3-30b-a3b-fp8',
+  }),
+  // Hosted in Switzerland: "data centers in Switzerland", requests neither
+  // stored nor used for training (infomaniak.com/en/hosting/llm-api).
+  swiss: providers.openaiCompatible({
+    name: 'infomaniak',
+    baseURL: `https://api.infomaniak.com/2/ai/${env.get('INFOMANIAK_PRODUCT_ID')}/openai/v1`,
+    apiKey: env.get('INFOMANIAK_TOKEN'),
+    model: 'Qwen/Qwen3-VL-235B-A22B-Instruct',
+    maxTokensField: 'max_completion_tokens',
+  }),
+}
+```
+
+| Option | What it does |
+|---|---|
+| `baseURL` | The API's base URL, up to and including `/v1`. Required. |
+| `model` | The chat model every request uses, unless the request names another. Required. |
+| `apiKey` | Sent as a bearer token. Leave it out for a server that needs none. |
+| `name` | The provider's name in responses and in `providerOptions`. Default `openai-compatible`. |
+| `embeddingModel` | The embedding model. Without it, the provider does not embed. |
+| `features` | What the model supports: `{ tools, structuredOutput, images }`. Default: tools and structured output on, images off. |
+| `maxTokens` | The output limit when a request sets none. Default 16 000. |
+| `maxTokensField` | `max_tokens` (default: Ollama, Workers AI) or `max_completion_tokens` (Infomaniak). |
+| `streamUsage` | Ask a stream for its token usage. Default true; turn it off for a service that rejects the field. |
+| `maxRetries` | How many times a rate-limited, overloaded or failed request is retried, following `retry-after`. Default 2. |
+| `headers` | Further headers sent with every request. |
+
+What a model can do depends on the model, not on the API: declare it in
+`features`, and polaris refuses a request asking for more before sending it.
+Reasoning comes back as `reasoning` parts, wherever the service puts it
+(`reasoning` for Groq and Ollama, `reasoning_content` for Workers AI). A tool
+call whose arguments are not valid JSON keeps the string the model wrote, so
+your validation refuses it.
+
+Notes on the services, from their documentation:
+
+- **Ollama** ignores `toolChoice`, and reports an error met mid-stream inside
+  the stream; polaris raises it as `E_POLARIS_PROVIDER_UNAVAILABLE`.
+- **Groq** offers strict structured output on a few models only, and none while
+  streaming or with tools.
+- **Infomaniak** streams unless told not to (polaris always says), reads only
+  `max_completion_tokens`, and rejects the older `json_object` format (polaris
+  only sends `json_schema`).
+- **Workers AI** documents structured output for a few models only, and none
+  while streaming.
 
 ## A key per call
 

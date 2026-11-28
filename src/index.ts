@@ -16,6 +16,10 @@ export {
 	type ClientOptions,
 	PolarisClient,
 } from "./PolarisClient.js";
-export { type AnthropicConfig, providers } from "./providers.js";
+export {
+	type AnthropicConfig,
+	type OpenAICompatibleConfig,
+	providers,
+} from "./providers.js";
 export { createResponse, type ResponseInput } from "./response.js";
 export type * from "./types.js";
