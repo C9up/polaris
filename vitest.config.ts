@@ -2,6 +2,9 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
 	test: {
+		// The first test that reaches the Anthropic driver imports the SDK cold,
+		// which took 7 s on a loaded machine: past the 5 s default.
+		testTimeout: 15_000,
 		coverage: {
 			provider: "v8",
 			include: ["src/**"],

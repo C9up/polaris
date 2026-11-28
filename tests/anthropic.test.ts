@@ -286,10 +286,53 @@ describe("Anthropic request", () => {
 					schema: {
 						type: "object",
 						properties: { canton: { type: "string" } },
+						additionalProperties: false,
 					},
 				},
 			},
 		});
+	});
+
+	it("rewrites an output schema into what Claude's structured output takes", async () => {
+		const { fetch, sent } = stub(json(message([])));
+		await claude(fetch).chat({
+			...ask(),
+			output: {
+				name: "profile",
+				schema: {
+					type: "object",
+					properties: { canton: { type: "string", minLength: 2 } },
+					required: ["canton"],
+				},
+			},
+		});
+		expect(sent[0]?.body.output_config).toEqual({
+			format: {
+				type: "json_schema",
+				schema: {
+					type: "object",
+					properties: {
+						canton: { type: "string", description: "{minLength: 2}" },
+					},
+					additionalProperties: false,
+					required: ["canton"],
+				},
+			},
+		});
+	});
+
+	it("refuses an output schema Claude cannot take", async () => {
+		const { fetch, sent } = stub();
+		await expect(
+			claude(fetch).chat({
+				...ask(),
+				output: {
+					name: "x",
+					schema: { type: "object", properties: { any: {} } },
+				},
+			}),
+		).rejects.toThrow(/output schema cannot be sent to Claude/);
+		expect(sent).toHaveLength(0);
 	});
 
 	it("uses the call's own key instead of the configured one", async () => {

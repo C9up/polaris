@@ -59,6 +59,12 @@ export const E_POLARIS_RESPONSE_TOO_LARGE = createError<[number]>(
 	"E_POLARIS_RESPONSE_TOO_LARGE",
 );
 
+/** A structured answer did not match its schema, or could not be had. */
+export const E_POLARIS_INVALID_OUTPUT = createError<[string, string]>(
+	"[polaris] '%s' gave no valid answer: %s",
+	"E_POLARIS_INVALID_OUTPUT",
+);
+
 /** A tool run was still calling tools at its last allowed step. */
 export const E_POLARIS_TOO_MANY_STEPS = createError<[number]>(
 	"[polaris] the model was still calling tools after %d steps.",

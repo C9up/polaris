@@ -86,11 +86,31 @@ export function anthropic(config: AnthropicConfig): ProviderFactory {
 	return () => new AnthropicDriver(config);
 }
 
-let loading: Promise<Sdk> | undefined;
+/** What the driver loads from the SDK on its first request. */
+interface Loaded {
+	readonly Anthropic: Sdk;
+	/**
+	 * The SDK's own rewrite of a JSON Schema into what Claude's structured
+	 * output accepts: `additionalProperties: false` on every object, and the
+	 * constraints it does not enforce (`minLength`, `minimum`…) moved into the
+	 * description. polaris checks the answer against the full schema after.
+	 */
+	readonly strictSchema: (
+		schema: Record<string, unknown>,
+	) => Record<string, unknown>;
+}
 
-function loadSdk(): Promise<Sdk> {
-	loading ??= import("@anthropic-ai/sdk").then(
-		(module) => module.default,
+let loading: Promise<Loaded> | undefined;
+
+function loadSdk(): Promise<Loaded> {
+	loading ??= Promise.all([
+		import("@anthropic-ai/sdk"),
+		import("@anthropic-ai/sdk/lib/transform-json-schema"),
+	]).then(
+		([sdk, transform]) => ({
+			Anthropic: sdk.default,
+			strictSchema: (schema) => transform.transformJSONSchema(schema),
+		}),
 		(cause: unknown) => {
 			loading = undefined;
 			throw new E_POLARIS_INVALID_CONFIG(
@@ -132,11 +152,11 @@ class AnthropicDriver implements PolarisDriver {
 	}
 
 	async chat(request: ChatRequest, call: DriverCall): Promise<ChatResponse> {
-		const sdk = await loadSdk();
+		const { Anthropic: sdk, strictSchema } = await loadSdk();
 		const client = this.#client(sdk, call);
 		try {
 			const message = await client.beta.messages.create(
-				{ ...this.#params(request, false), stream: false },
+				{ ...this.#params(request, false, strictSchema), stream: false },
 				{ signal: call.signal },
 			);
 			return toResponse(message);
@@ -149,11 +169,14 @@ class AnthropicDriver implements PolarisDriver {
 		request: ChatRequest,
 		call: DriverCall,
 	): AsyncGenerator<StreamEvent, void, undefined> {
-		const sdk = await loadSdk();
+		const { Anthropic: sdk, strictSchema } = await loadSdk();
 		const client = this.#client(sdk, call);
-		const stream = client.beta.messages.stream(this.#params(request, true), {
-			signal: call.signal,
-		});
+		const stream = client.beta.messages.stream(
+			this.#params(request, true, strictSchema),
+			{
+				signal: call.signal,
+			},
+		);
 		let ended = false;
 		try {
 			for await (const event of stream) {
@@ -196,7 +219,11 @@ class AnthropicDriver implements PolarisDriver {
 		});
 	}
 
-	#params(request: ChatRequest, streaming: boolean): Params {
+	#params(
+		request: ChatRequest,
+		streaming: boolean,
+		strictSchema: Loaded["strictSchema"],
+	): Params {
 		const config = this.#config;
 		const extra = providerOptions(request);
 		const betas = [
@@ -209,7 +236,7 @@ class AnthropicDriver implements PolarisDriver {
 				? {
 						format: {
 							type: "json_schema",
-							schema: { ...request.output.schema },
+							schema: outputSchema(strictSchema, request.output.schema),
 						},
 					}
 				: {}),
@@ -255,6 +282,23 @@ class AnthropicDriver implements PolarisDriver {
 				: {}),
 			...(betas.length > 0 ? { betas } : {}),
 		};
+	}
+}
+
+/** A structured output's schema as Claude takes it; a schema it cannot take is the request's fault. */
+function outputSchema(
+	strictSchema: Loaded["strictSchema"],
+	schema: JsonSchema,
+): Record<string, unknown> {
+	try {
+		return strictSchema({ ...schema });
+	} catch (cause) {
+		throw new E_POLARIS_INVALID_REQUEST(
+			[
+				`the output schema cannot be sent to Claude: ${cause instanceof Error ? cause.message : String(cause)}`,
+			],
+			{ cause },
+		);
 	}
 }
 

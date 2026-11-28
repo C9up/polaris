@@ -136,6 +136,38 @@ Schema v1, as rune's schemas do. polaris itself depends on no validation
 library. A returned string goes to the model as it is; anything else is sent as
 JSON.
 
+## Structured output
+
+`extract()` asks for one JSON value that matches a schema, and returns it typed
+and validated:
+
+```ts
+const profile = rune.create({
+  canton: rune.string().minLength(2),
+  borderCommuter: rune.boolean(),
+})
+
+const { value, attempts, usage } = await polaris.extract({
+  messages: conversation,
+  schema: profile,
+  name: 'profile',
+  description: "The person's situation, as far as the conversation tells",
+})
+
+value.canton // string, checked by the schema
+```
+
+- The provider's own structured-output mode is used when it has one. Without
+  it, polaris gives the model a tool to call with the answer.
+- The answer is always checked against the schema itself, constraints the
+  provider does not enforce included (`minLength`, `minimum`…).
+- An answer that fails the schema, or is not JSON, goes back to the model with
+  the schema's issues, once by default (`{ retries: 2 }` to allow more). After
+  that, `extract()` raises `E_POLARIS_INVALID_OUTPUT`; its `cause.issues` lists
+  what was wrong.
+- A refused answer, or one cut at the output limit, raises at once: asking
+  again the same way would not help.
+
 ## Claude
 
 `providers.anthropic()` talks to Claude through the official SDK. Install it
@@ -164,6 +196,11 @@ await polaris.chat({
   providerOptions: { anthropic: { thinking: { type: 'adaptive', display: 'summarized' } } },
 })
 ```
+
+A structured output's schema is rewritten into what Claude accepts (every
+object closed with `additionalProperties: false`, unsupported constraints moved
+into the description), with the SDK's own rewrite; polaris then checks the
+answer against your full schema.
 
 Claude's reasoning comes back as `reasoning` parts. Every part of a reply keeps
 the block Claude sent (`origin`), so a reply passed back in the next request
@@ -323,6 +360,7 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_TIMEOUT` | The call ran past its deadline. |
 | `E_POLARIS_RESPONSE_TOO_LARGE` | The provider sent more than `maxResponseBytes`. |
 | `E_POLARIS_STREAM_INCOMPLETE` | A stream ended without its final response. |
+| `E_POLARIS_INVALID_OUTPUT` | `extract()` got no answer matching the schema, after its retries; or the answer was refused or cut. |
 | `E_POLARIS_TOO_MANY_STEPS` | `run()` reached `maxSteps` with the model still calling tools. |
 | `E_POLARIS_INVALID_RESPONSE` | A driver broke the contract (wrong number of vectors…). |
 | `E_POLARIS_AUTHENTICATION` | The provider refused the key (401, 403). HTTP status 502. |

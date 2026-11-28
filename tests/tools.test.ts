@@ -3,12 +3,8 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import * as errors from "../src/errors.js";
 import { Polaris } from "../src/Polaris.js";
 import { createResponse } from "../src/response.js";
-import {
-	defineTool,
-	type ToolContext,
-	ToolError,
-	type ToolSchema,
-} from "../src/tools.js";
+import type { StandardSchema } from "../src/schema.js";
+import { defineTool, type ToolContext, ToolError } from "../src/tools.js";
 import type {
 	AssistantPart,
 	ChatRequest,
@@ -157,7 +153,7 @@ describe("defineTool", () => {
 	});
 
 	it("works with a schema from another library that speaks the same standards", async () => {
-		const schema: ToolSchema<{ amount: number }> = {
+		const schema: StandardSchema<{ amount: number }> = {
 			"~standard": {
 				version: 1,
 				vendor: "hand-written",
@@ -219,7 +215,7 @@ describe("defineTool", () => {
 	});
 
 	it("refuses a schema that does not describe an object", () => {
-		const schema: ToolSchema<string> = {
+		const schema: StandardSchema<string> = {
 			"~standard": {
 				version: 1,
 				vendor: "x",

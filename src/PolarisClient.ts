@@ -6,7 +6,10 @@ import {
 	E_POLARIS_TIMEOUT,
 	E_POLARIS_UNSUPPORTED,
 } from "./errors.js";
+import { type ExtractRequest, type ExtractResult, extract } from "./extract.js";
 import { scrub } from "./redact.js";
+import { addUsage, NO_USAGE } from "./response.js";
+import type { SchemaOutput, StandardSchema } from "./schema.js";
 import { type PolarisTool, runToolCalls, tooManySteps } from "./tools.js";
 import { boundFetch, untilAborted } from "./transport.js";
 import type {
@@ -64,6 +67,11 @@ export interface RunResult {
 }
 
 const DEFAULT_MAX_STEPS = 8;
+
+export interface ExtractOptions extends CallOptions {
+	/** Requests sent again after an answer that failed the schema. Default 1. */
+	readonly retries?: number;
+}
 
 /** The bounds every call of a client runs under. */
 export interface ClientOptions {
@@ -213,12 +221,7 @@ export class PolarisClient {
 		const definitions = request.tools.map((tool) => tool.definition);
 		const signal = options.signal ?? new AbortController().signal;
 		const messages: Message[] = [...request.messages];
-		let usage: Usage = {
-			inputTokens: 0,
-			outputTokens: 0,
-			cacheReadTokens: 0,
-			cacheWriteTokens: 0,
-		};
+		let usage: Usage = NO_USAGE;
 
 		for (let step = 1; step <= maxSteps; step++) {
 			// A copy per request: the history grows after it is sent, and what a
@@ -249,6 +252,31 @@ export class PolarisClient {
 			});
 		}
 		throw tooManySteps(maxSteps);
+	}
+
+	/**
+	 * Ask for one value matching `schema`, and get it typed and validated.
+	 * The provider's structured-output mode is used when it has one, a tool
+	 * otherwise. An answer that fails the schema goes back to the model with
+	 * the schema's issues, `retries` times at most, then raises
+	 * `E_POLARIS_INVALID_OUTPUT`.
+	 */
+	async extract<S extends StandardSchema>(
+		request: ExtractRequest<S>,
+		options: ExtractOptions = {},
+	): Promise<ExtractResult<SchemaOutput<S>>> {
+		const retries = options.retries ?? 1;
+		if (!(Number.isInteger(retries) && retries >= 0)) {
+			throw new E_POLARIS_INVALID_REQUEST([
+				"`retries` must be an integer, 0 or more",
+			]);
+		}
+		return extract(
+			request,
+			retries,
+			{ ...this.#driver.features, provider: this.#driver.provider },
+			(chat) => this.chat(chat, options),
+		);
 	}
 
 	/** Turn texts into vectors, one per input, in input order. */
@@ -382,15 +410,6 @@ export class PolarisClient {
 			return new E_POLARIS_TIMEOUT([prepared.timeout]);
 		return scrub(error, this.#driver.provider, [prepared.call.apiKey]);
 	}
-}
-
-function addUsage(a: Usage, b: Usage): Usage {
-	return {
-		inputTokens: a.inputTokens + b.inputTokens,
-		outputTokens: a.outputTokens + b.outputTokens,
-		cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
-		cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
-	};
 }
 
 function isCount(value: number): boolean {

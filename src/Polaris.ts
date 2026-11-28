@@ -3,9 +3,11 @@ import {
 	E_POLARIS_NO_DEFAULT_PROVIDER,
 	E_POLARIS_UNKNOWN_PROVIDER,
 } from "./errors.js";
+import type { ExtractRequest, ExtractResult } from "./extract.js";
 import {
 	type CallOptions,
 	type ClientOptions,
+	type ExtractOptions,
 	isTimeout,
 	MAX_TIMEOUT,
 	PolarisClient,
@@ -13,6 +15,7 @@ import {
 	type RunRequest,
 	type RunResult,
 } from "./PolarisClient.js";
+import type { SchemaOutput, StandardSchema } from "./schema.js";
 import type {
 	ChatRequest,
 	ChatResponse,
@@ -177,6 +180,14 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 	/** `use().run()`: the default provider. */
 	run(request: RunRequest, options?: RunOptions): Promise<RunResult> {
 		return this.use().run(request, options);
+	}
+
+	/** `use().extract()`: the default provider. */
+	extract<S extends StandardSchema>(
+		request: ExtractRequest<S>,
+		options?: ExtractOptions,
+	): Promise<ExtractResult<SchemaOutput<S>>> {
+		return this.use().extract(request, options);
 	}
 
 	/** `use().embed()`: the default provider. */

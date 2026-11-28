@@ -1,56 +1,22 @@
 /**
  * Tools the model may call, and the loop that runs them.
  *
- * A tool's input is described by a schema that speaks Standard Schema v1 for
- * validation and Standard JSON Schema v1 for its JSON Schema: a rune schema
- * (`rune.create({...})`) is one, and so is a schema from another library that
- * implements both. polaris imports no validation library.
+ * A tool's input is described by a {@link StandardSchema}: a rune schema
+ * (`rune.create({...})`) is one.
  */
 
 import {
 	E_POLARIS_INVALID_REQUEST,
 	E_POLARIS_TOO_MANY_STEPS,
 } from "./errors.js";
-import type {
-	JsonSchema,
-	ToolCallPart,
-	ToolDefinition,
-	ToolResultPart,
-} from "./types.js";
-
-/** One problem a schema found in a value. */
-export interface SchemaIssue {
-	readonly message: string;
-	readonly path?: readonly unknown[];
-}
-
-/** What a Standard Schema's `validate` answers. */
-export type SchemaResult<Output> =
-	| { readonly value: Output; readonly issues?: undefined }
-	| { readonly issues: readonly SchemaIssue[] };
-
-/**
- * The slice of Standard Schema v1 and Standard JSON Schema v1 polaris uses.
- * rune's validators carry both.
- */
-export interface ToolSchema<Output = unknown> {
-	readonly "~standard": {
-		readonly version: 1;
-		readonly vendor: string;
-		validate(
-			value: unknown,
-		): SchemaResult<Output> | Promise<SchemaResult<Output>>;
-		readonly jsonSchema: {
-			input(options?: { readonly target?: string }): Record<string, unknown>;
-		};
-	};
-}
-
-/** The value a schema hands back once it accepted the input. */
-export type SchemaOutput<S extends ToolSchema> = Extract<
-	Awaited<ReturnType<S["~standard"]["validate"]>>,
-	{ readonly value: unknown }
->["value"];
+import {
+	describeIssues,
+	objectJsonSchema,
+	type SchemaOutput,
+	type SchemaResult,
+	type StandardSchema,
+} from "./schema.js";
+import type { ToolCallPart, ToolDefinition, ToolResultPart } from "./types.js";
 
 /** What a tool's handler is given besides its input. */
 export interface ToolContext {
@@ -92,7 +58,7 @@ export type ToolOutcome =
 			readonly error: unknown;
 	  };
 
-export interface ToolSpec<S extends ToolSchema> {
+export interface ToolSpec<S extends StandardSchema> {
 	readonly name: string;
 	readonly description: string;
 	readonly schema: S;
@@ -116,7 +82,7 @@ const FAILED = "The tool failed.";
  *     run: async ({ canton }) => rules.find(canton),
  *   })
  */
-export function defineTool<S extends ToolSchema>(
+export function defineTool<S extends StandardSchema>(
 	spec: ToolSpec<S>,
 ): PolarisTool {
 	if (!TOOL_NAME.test(spec.name)) {
@@ -125,27 +91,7 @@ export function defineTool<S extends ToolSchema>(
 		]);
 	}
 	const standard = spec.schema["~standard"];
-	if (
-		standard?.version !== 1 ||
-		typeof standard.validate !== "function" ||
-		typeof standard.jsonSchema?.input !== "function"
-	) {
-		throw new E_POLARIS_INVALID_REQUEST([
-			`the schema of tool '${spec.name}' must implement Standard Schema v1 and Standard JSON Schema v1 (a rune schema does)`,
-		]);
-	}
-	// `$schema` names the dialect; a tool schema is read without it, and some
-	// providers refuse keys they do not expect.
-	const inputSchema: JsonSchema = Object.fromEntries(
-		Object.entries(standard.jsonSchema.input()).filter(
-			([key]) => key !== "$schema",
-		),
-	);
-	if (inputSchema.type !== "object") {
-		throw new E_POLARIS_INVALID_REQUEST([
-			`the schema of tool '${spec.name}' must describe an object`,
-		]);
-	}
+	const inputSchema = objectJsonSchema(spec.schema, `tool '${spec.name}'`);
 
 	return {
 		name: spec.name,
@@ -178,21 +124,6 @@ export function defineTool<S extends ToolSchema>(
 			}
 		},
 	};
-}
-
-function describeIssues(issues: readonly SchemaIssue[]): string {
-	return issues
-		.map((issue) => {
-			const path = (issue.path ?? [])
-				.map((segment) =>
-					typeof segment === "object" && segment !== null && "key" in segment
-						? String(segment.key)
-						: String(segment),
-				)
-				.join(".");
-			return path === "" ? issue.message : `${path}: ${issue.message}`;
-		})
-		.join("; ");
 }
 
 function toContent(value: unknown): string {

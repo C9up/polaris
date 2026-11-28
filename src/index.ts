@@ -5,6 +5,7 @@
 import "./augmentations.js";
 
 export * as errors from "./errors.js";
+export type { ExtractRequest, ExtractResult } from "./extract.js";
 export {
 	type DeclaredProviders,
 	defineConfig,
@@ -14,6 +15,7 @@ export {
 export {
 	type CallOptions,
 	type ClientOptions,
+	type ExtractOptions,
 	PolarisClient,
 	type RunOptions,
 	type RunRequest,
@@ -24,17 +26,24 @@ export {
 	type OpenAICompatibleConfig,
 	providers,
 } from "./providers.js";
-export { createResponse, type ResponseInput } from "./response.js";
+export {
+	addUsage,
+	createResponse,
+	NO_USAGE,
+	type ResponseInput,
+} from "./response.js";
+export type {
+	SchemaIssue,
+	SchemaOutput,
+	SchemaResult,
+	StandardSchema,
+} from "./schema.js";
 export {
 	defineTool,
 	type PolarisTool,
-	type SchemaIssue,
-	type SchemaOutput,
-	type SchemaResult,
 	type ToolContext,
 	ToolError,
 	type ToolOutcome,
-	type ToolSchema,
 	type ToolSpec,
 } from "./tools.js";
 export type * from "./types.js";

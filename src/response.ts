@@ -15,6 +15,24 @@ export interface ResponseInput {
 	readonly usage?: Partial<Usage>;
 }
 
+/** Usage of nothing yet: what a sum of usages starts from. */
+export const NO_USAGE: Usage = {
+	inputTokens: 0,
+	outputTokens: 0,
+	cacheReadTokens: 0,
+	cacheWriteTokens: 0,
+};
+
+/** Two usages added up: the cost of a run or of several attempts. */
+export function addUsage(a: Usage, b: Usage): Usage {
+	return {
+		inputTokens: a.inputTokens + b.inputTokens,
+		outputTokens: a.outputTokens + b.outputTokens,
+		cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+		cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+	};
+}
+
 /**
  * Build a {@link ChatResponse} from what a provider returned: `text` and
  * `toolCalls` are derived from `content`, and missing usage counts are 0.
