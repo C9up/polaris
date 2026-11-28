@@ -86,9 +86,14 @@ loop early cancels the request to the provider.
 In a ream route, answer with an SSE stream and hand it to `streamTo()`:
 
 ```ts
-router.post('/chat', async ({ request, response }) => {
+router.post('/chat', async ({ auth, request, response }) => {
+  // The question comes from the browser; the history comes from your
+  // database. Never take assistant turns or tool results from the client.
+  const { question } = await request.validateUsing(chatValidator)
+  const messages = [...(await conversations.history(auth.user)), { role: 'user', content: question }]
+
   const sse = await response.sse()
-  void polaris.use('claude').streamTo(sse, { messages: request.input('messages') }).then((outcome) => {
+  void polaris.use('claude').streamTo(sse, { messages }).then((outcome) => {
     if (outcome.status === 'failed') logger.error(outcome.error)
   })
 })
@@ -128,8 +133,8 @@ default), sent one after the other, their order kept; polaris checks that
 every batch answered with vectors of one size. `dimensions` in the request
 asks a model that can shorten its vectors for that length.
 
-Claude has no embedding model: `providers.anthropic()` reports
-`features.embeddings: false`, and `embed()` raises `E_POLARIS_UNSUPPORTED`.
+Claude has no embedding model: `polaris.use('claude').features.embeddings` is
+`false`, and `embed()` raises `E_POLARIS_UNSUPPORTED`.
 Use an OpenAI-compatible provider with an `embeddingModel`, such as a local
 Ollama (`bge-m3`, `nomic-embed-text`: the texts never leave the server),
 Infomaniak in Switzerland (`bge_multilingual_gemma2`), Cloudflare Workers AI

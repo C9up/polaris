@@ -257,3 +257,23 @@ describe("extract input checks", () => {
 		expect(requests).toHaveLength(0);
 	});
 });
+
+describe("extract cost", () => {
+	it("adds up the cost of every attempt", async () => {
+		const replies = [
+			reply('{"canton":"G","borderCommuter":true}'),
+			reply('{"canton":"GE","borderCommuter":true}'),
+		];
+		const polaris = new Polaris({
+			default: "main",
+			providers: {
+				main: () =>
+					makeDriver({ chat: async () => replies.shift() ?? reply("") }),
+			},
+			pricing: { currency: "CHF", models: { m: { input: "1", output: "2" } } },
+		});
+		const result = await polaris.extract({ ...userSays, schema: profile });
+		// Each attempt: 30 input tokens at 1 and 5 output tokens at 2, per million.
+		expect(result.cost).toEqual({ amount: "0.00008", currency: "CHF" });
+	});
+});

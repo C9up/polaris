@@ -7,11 +7,13 @@
  * answer that fails goes back to the model with the schema's issues.
  */
 
+import type { Cost } from "./cost.js";
 import {
 	E_POLARIS_INVALID_OUTPUT,
 	E_POLARIS_INVALID_REQUEST,
 	E_POLARIS_UNSUPPORTED,
 } from "./errors.js";
+import { addCost } from "./meter.js";
 import { addUsage, NO_USAGE } from "./response.js";
 import {
 	describeIssues,
@@ -50,6 +52,8 @@ export interface ExtractResult<T> {
 	readonly attempts: number;
 	/** Tokens of every request, added up. */
 	readonly usage: Usage;
+	/** What every request cost, added up, when each one is priced. */
+	readonly cost?: Cost;
 }
 
 const NAME = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -105,11 +109,15 @@ export async function extract<S extends StandardSchema>(
 
 	const messages: Message[] = [...request.messages];
 	let usage: Usage = NO_USAGE;
+	let cost: Cost | undefined;
+	let priced = true;
 	let issues: readonly SchemaIssue[] = [];
 
 	for (let attempt = 1; attempt <= retries + 1; attempt++) {
 		const response = await send({ ...base, messages: [...messages] });
 		usage = addUsage(usage, response.usage);
+		cost = addCost(cost, response.cost);
+		priced = priced && response.cost !== undefined;
 		// An answer the provider refused or cut short will not get better by
 		// asking again the same way.
 		if (response.stopReason === "refusal") {
@@ -134,7 +142,13 @@ export async function extract<S extends StandardSchema>(
 				? candidate
 				: await schema["~standard"].validate(candidate.value);
 		if (result.issues === undefined) {
-			return { value: result.value, response, attempts: attempt, usage };
+			return {
+				value: result.value,
+				response,
+				attempts: attempt,
+				usage,
+				...(priced && cost !== undefined ? { cost } : {}),
+			};
 		}
 
 		issues = result.issues;
