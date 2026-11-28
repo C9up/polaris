@@ -89,6 +89,53 @@ const { vectors, dimensions } = await polaris.embed({ inputs: ['first text', 'se
 
 One `Float32Array` per input, in input order.
 
+## Tools
+
+A tool is a function the model may ask your application to run. Declare it
+with a schema for its input, and let `run()` handle the back and forth:
+
+```ts
+import rune from '@c9up/rune'
+import { defineTool, ToolError } from '@c9up/polaris'
+
+const cantonRule = defineTool({
+  name: 'canton_rule',
+  description: 'Look up a tax rule for a Swiss canton',
+  schema: rune.create({ canton: rune.string().minLength(2) }),
+  async run({ canton }) {
+    const rule = await rules.find(canton)
+    if (!rule) throw new ToolError(`No canton named '${canton}'.`)
+    return rule
+  },
+})
+
+const { response, messages, steps, usage } = await polaris.run(
+  { messages: [{ role: 'user', content: 'How is a cross-border commuter taxed in Geneva?' }], tools: [cantonRule] },
+  { maxSteps: 5, onToolError: (error, call) => logger.warn({ error, tool: call.name }) },
+)
+```
+
+`run()` sends the request, runs the tools the model calls, sends their results
+back, and goes on until the model answers without calling a tool:
+
+- The handler's input is typed from the schema, and checked by it first. Input
+  that fails the schema goes back to the model as an error it can correct; the
+  handler does not run.
+- The calls of one turn run at the same time, and their results go back in one
+  message.
+- A `ToolError`'s message is shown to the model. Any other error reaches it as
+  "The tool failed.": its message and stack stay on your server.
+  `onToolError` receives the real error.
+- After `maxSteps` requests (8 by default) with the model still calling tools,
+  `run()` raises `E_POLARIS_TOO_MANY_STEPS`.
+- A reply cut at the output limit, or refused, is returned without running its
+  tool calls, which may be incomplete.
+
+The schema is any object that implements Standard Schema v1 and Standard JSON
+Schema v1, as rune's schemas do. polaris itself depends on no validation
+library. A returned string goes to the model as it is; anything else is sent as
+JSON.
+
 ## Claude
 
 `providers.anthropic()` talks to Claude through the official SDK. Install it
@@ -276,6 +323,7 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_TIMEOUT` | The call ran past its deadline. |
 | `E_POLARIS_RESPONSE_TOO_LARGE` | The provider sent more than `maxResponseBytes`. |
 | `E_POLARIS_STREAM_INCOMPLETE` | A stream ended without its final response. |
+| `E_POLARIS_TOO_MANY_STEPS` | `run()` reached `maxSteps` with the model still calling tools. |
 | `E_POLARIS_INVALID_RESPONSE` | A driver broke the contract (wrong number of vectors…). |
 | `E_POLARIS_AUTHENTICATION` | The provider refused the key (401, 403). HTTP status 502. |
 | `E_POLARIS_RATE_LIMITED` | The provider is rate limiting, after the retries. HTTP status 503. |

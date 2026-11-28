@@ -15,6 +15,9 @@ export {
 	type CallOptions,
 	type ClientOptions,
 	PolarisClient,
+	type RunOptions,
+	type RunRequest,
+	type RunResult,
 } from "./PolarisClient.js";
 export {
 	type AnthropicConfig,
@@ -22,4 +25,16 @@ export {
 	providers,
 } from "./providers.js";
 export { createResponse, type ResponseInput } from "./response.js";
+export {
+	defineTool,
+	type PolarisTool,
+	type SchemaIssue,
+	type SchemaOutput,
+	type SchemaResult,
+	type ToolContext,
+	ToolError,
+	type ToolOutcome,
+	type ToolSchema,
+	type ToolSpec,
+} from "./tools.js";
 export type * from "./types.js";

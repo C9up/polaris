@@ -59,6 +59,12 @@ export const E_POLARIS_RESPONSE_TOO_LARGE = createError<[number]>(
 	"E_POLARIS_RESPONSE_TOO_LARGE",
 );
 
+/** A tool run was still calling tools at its last allowed step. */
+export const E_POLARIS_TOO_MANY_STEPS = createError<[number]>(
+	"[polaris] the model was still calling tools after %d steps.",
+	"E_POLARIS_TOO_MANY_STEPS",
+);
+
 /** A stream ended without its final `done` event. */
 export const E_POLARIS_STREAM_INCOMPLETE = createError<[string]>(
 	"[polaris] the stream from '%s' ended before its final response.",

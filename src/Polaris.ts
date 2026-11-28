@@ -9,6 +9,9 @@ import {
 	isTimeout,
 	MAX_TIMEOUT,
 	PolarisClient,
+	type RunOptions,
+	type RunRequest,
+	type RunResult,
 } from "./PolarisClient.js";
 import type {
 	ChatRequest,
@@ -169,6 +172,11 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 		options?: CallOptions,
 	): AsyncGenerator<StreamEvent, void, undefined> {
 		return this.use().stream(request, options);
+	}
+
+	/** `use().run()`: the default provider. */
+	run(request: RunRequest, options?: RunOptions): Promise<RunResult> {
+		return this.use().run(request, options);
 	}
 
 	/** `use().embed()`: the default provider. */

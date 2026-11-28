@@ -46,6 +46,7 @@
     "@anthropic-ai/sdk": "^1.11.0",
     "@biomejs/biome": "^2.6.8",
     "@c9up/ream": "^0.2.32",
+    "@c9up/rune": "^0.2.5",
     "@types/node": "^22.20.1",
     "@vitest/coverage-v8": "4.1.12",
     "typescript": "^6.0.3",

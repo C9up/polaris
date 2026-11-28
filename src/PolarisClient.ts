@@ -7,6 +7,7 @@ import {
 	E_POLARIS_UNSUPPORTED,
 } from "./errors.js";
 import { scrub } from "./redact.js";
+import { type PolarisTool, runToolCalls, tooManySteps } from "./tools.js";
 import { boundFetch, untilAborted } from "./transport.js";
 import type {
 	ChatRequest,
@@ -15,9 +16,12 @@ import type {
 	DriverFeatures,
 	EmbedRequest,
 	EmbedResponse,
+	Message,
 	PolarisDriver,
 	StreamEvent,
+	ToolCallPart,
 	Transport,
+	Usage,
 } from "./types.js";
 
 /** Options for one call. */
@@ -32,6 +36,34 @@ export interface CallOptions {
 	/** Overrides the configured deadline for this call, in ms. */
 	readonly timeout?: number;
 }
+
+/** A request whose tools polaris runs itself. */
+export type RunRequest = Omit<ChatRequest, "tools"> & {
+	readonly tools: readonly PolarisTool[];
+};
+
+export interface RunOptions extends CallOptions {
+	/** Requests sent at most, the first included. Default 8. */
+	readonly maxSteps?: number;
+	/**
+	 * Told of every failed tool call: invalid input, an unknown tool, a handler
+	 * that threw. The model only reads a short message; this gets the error.
+	 */
+	readonly onToolError?: (error: unknown, call: ToolCallPart) => void;
+}
+
+export interface RunResult {
+	/** The last reply: the one that did not call tools. */
+	readonly response: ChatResponse;
+	/** The whole conversation: the request's messages, then every turn of the run. */
+	readonly messages: readonly Message[];
+	/** Requests sent. */
+	readonly steps: number;
+	/** Tokens of every request of the run, added up. */
+	readonly usage: Usage;
+}
+
+const DEFAULT_MAX_STEPS = 8;
 
 /** The bounds every call of a client runs under. */
 export interface ClientOptions {
@@ -161,6 +193,62 @@ export class PolarisClient {
 			if (!finished) stop.abort();
 			await iterator?.return?.().catch(() => undefined);
 		}
+	}
+
+	/**
+	 * Send a request and run the tools the model calls, until it answers
+	 * without calling one. Each turn's calls run at once and are answered in
+	 * one message. Input that fails a tool's schema goes back to the model as
+	 * an error it can correct. A reply cut at the output limit or refused is
+	 * returned as it is: its tool calls may be incomplete.
+	 */
+	async run(request: RunRequest, options: RunOptions = {}): Promise<RunResult> {
+		const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+		if (!isCount(maxSteps)) {
+			throw new E_POLARIS_INVALID_REQUEST([
+				"`maxSteps` must be a positive integer",
+			]);
+		}
+		const tools = new Map(request.tools.map((tool) => [tool.name, tool]));
+		const definitions = request.tools.map((tool) => tool.definition);
+		const signal = options.signal ?? new AbortController().signal;
+		const messages: Message[] = [...request.messages];
+		let usage: Usage = {
+			inputTokens: 0,
+			outputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+		};
+
+		for (let step = 1; step <= maxSteps; step++) {
+			// A copy per request: the history grows after it is sent, and what a
+			// request carried must stay what it was (a log, a driver keeping it).
+			const response = await this.chat(
+				{ ...request, messages: [...messages], tools: definitions },
+				options,
+			);
+			usage = addUsage(usage, response.usage);
+			messages.push(response.message);
+
+			// A paused turn goes back as it is, and the provider carries on.
+			if (response.stopReason === "pause") continue;
+			if (
+				response.stopReason !== "tool_use" ||
+				response.toolCalls.length === 0
+			) {
+				return { response, messages, steps: step, usage };
+			}
+			messages.push({
+				role: "user",
+				content: await runToolCalls(
+					response.toolCalls,
+					tools,
+					signal,
+					options.onToolError,
+				),
+			});
+		}
+		throw tooManySteps(maxSteps);
 	}
 
 	/** Turn texts into vectors, one per input, in input order. */
@@ -294,6 +382,15 @@ export class PolarisClient {
 			return new E_POLARIS_TIMEOUT([prepared.timeout]);
 		return scrub(error, this.#driver.provider, [prepared.call.apiKey]);
 	}
+}
+
+function addUsage(a: Usage, b: Usage): Usage {
+	return {
+		inputTokens: a.inputTokens + b.inputTokens,
+		outputTokens: a.outputTokens + b.outputTokens,
+		cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+		cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+	};
 }
 
 function isCount(value: number): boolean {
