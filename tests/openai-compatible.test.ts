@@ -700,6 +700,76 @@ describe("OpenAI-compatible embeddings", () => {
 	});
 });
 
+describe("OpenAI-compatible embedding batches", () => {
+	/** An embeddings answer for `inputs`, each vector [batch, position], rows given back reversed. */
+	const batchAnswer = (batch: number, size: number, dimensions = 2) =>
+		json({
+			model: "bge-m3",
+			data: Array.from({ length: size }, (_, index) => ({
+				index,
+				embedding: dimensions === 2 ? [batch, index] : [batch, index, 0],
+			})).reverse(),
+			usage: { prompt_tokens: size * 3 },
+		});
+
+	it("splits a long list into batches, sent one after the other, and keeps the input order", async () => {
+		const { fetch, sent } = stub(
+			batchAnswer(0, 2),
+			batchAnswer(1, 2),
+			batchAnswer(2, 1),
+		);
+		const response = await provider(fetch, {
+			embeddingModel: "bge-m3",
+			embeddingBatchSize: 2,
+		}).embed({
+			inputs: ["a", "b", "c", "d", "e"],
+		});
+		expect(sent.map((request) => request.body.input)).toEqual([
+			["a", "b"],
+			["c", "d"],
+			["e"],
+		]);
+		expect(response.vectors.map((vector) => [...vector])).toEqual([
+			[0, 0],
+			[0, 1],
+			[1, 0],
+			[1, 1],
+			[2, 0],
+		]);
+		expect(response).toMatchObject({
+			model: "bge-m3",
+			dimensions: 2,
+			usage: { inputTokens: 15 },
+		});
+	});
+
+	it("refuses batches whose vectors do not have one dimension", async () => {
+		const { fetch } = stub(batchAnswer(0, 1), batchAnswer(1, 1, 3));
+		await expect(
+			provider(fetch, {
+				embeddingModel: "bge-m3",
+				embeddingBatchSize: 1,
+			}).embed({ inputs: ["a", "b"] }),
+		).rejects.toThrow(/do not all have the announced 2 dimensions/);
+	});
+
+	it("refuses a batch answered with the wrong number of vectors", async () => {
+		const { fetch } = stub(batchAnswer(0, 1));
+		await expect(
+			provider(fetch, {
+				embeddingModel: "bge-m3",
+				embeddingBatchSize: 2,
+			}).embed({ inputs: ["a", "b"] }),
+		).rejects.toThrow(/1 vectors for a batch of 2 inputs/);
+	});
+
+	it("refuses a batch size that is not a positive integer", () => {
+		expect(() =>
+			provider(stub().fetch, { embeddingModel: "e", embeddingBatchSize: 0 }),
+		).toThrow(/`embeddingBatchSize` must be a positive integer/);
+	});
+});
+
 describe("documented services", () => {
 	it("Groq: reasoning in `reasoning`, extra fields ignored, `retry-after` in seconds honoured", async () => {
 		const { fetch, sent } = stub(

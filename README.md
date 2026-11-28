@@ -116,10 +116,24 @@ events on a relay channel next to it.
 ### Embeddings
 
 ```ts
-const { vectors, dimensions } = await polaris.embed({ inputs: ['first text', 'second text'] })
+const { vectors, model, dimensions } = await polaris.use('local').embed({ inputs: passages })
 ```
 
-One `Float32Array` per input, in input order.
+One `Float32Array` per input, in input order, every one of `dimensions`
+numbers. `model` is the model that answered: keep it with the vectors, so an
+index can refuse vectors from another model, which would not compare.
+
+A long list is split into batches of `embeddingBatchSize` inputs (128 by
+default), sent one after the other, their order kept; polaris checks that
+every batch answered with vectors of one size. `dimensions` in the request
+asks a model that can shorten its vectors for that length.
+
+Claude has no embedding model: `providers.anthropic()` reports
+`features.embeddings: false`, and `embed()` raises `E_POLARIS_UNSUPPORTED`.
+Use an OpenAI-compatible provider with an `embeddingModel`, such as a local
+Ollama (`bge-m3`, `nomic-embed-text`: the texts never leave the server),
+Infomaniak in Switzerland (`bge_multilingual_gemma2`), Cloudflare Workers AI
+(`@cf/baai/bge-m3`) or OpenAI (`text-embedding-3-small`).
 
 ## Tools
 
@@ -285,6 +299,7 @@ providers: {
 | `apiKey` | Sent as a bearer token. Leave it out for a server that needs none. |
 | `name` | The provider's name in responses and in `providerOptions`. Default `openai-compatible`. |
 | `embeddingModel` | The embedding model. Without it, the provider does not embed. |
+| `embeddingBatchSize` | Inputs per embedding request; a longer list is sent in batches, in order. Default 128. |
 | `features` | What the model supports: `{ tools, structuredOutput, images }`. Default: tools and structured output on, images off. |
 | `maxTokens` | The output limit when a request sets none. Default 16 000. |
 | `maxTokensField` | `max_tokens` (default: Ollama, Workers AI) or `max_completion_tokens` (Infomaniak). |

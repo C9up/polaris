@@ -42,6 +42,8 @@ const DEFAULT_MAX_TOKENS = 16_000;
 const RETRYABLE = new Set([408, 409, 429, 498]);
 const MAX_RETRY_DELAY = 60_000;
 const BASE_RETRY_DELAY = 500;
+/** Inputs per embedding request: well under OpenAI's 2048, for services that take fewer. */
+const DEFAULT_EMBEDDING_BATCH = 128;
 
 export interface OpenAICompatibleConfig {
 	/** The API's base URL, up to and including `/v1`: `http://localhost:11434/v1`. */
@@ -57,6 +59,11 @@ export interface OpenAICompatibleConfig {
 	readonly name?: string;
 	/** The embedding model. Without it, the provider does not embed. */
 	readonly embeddingModel?: string;
+	/**
+	 * Inputs sent per embedding request; a longer list is split into batches
+	 * sent one after the other, its order kept. Default 128.
+	 */
+	readonly embeddingBatchSize?: number;
 	/**
 	 * What the model supports. Default: tools and structured output on,
 	 * images off. Declare what your model does, and polaris refuses the rest
@@ -131,6 +138,14 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		if (config.maxTokens !== undefined && !isCount(config.maxTokens)) {
 			throw new E_POLARIS_INVALID_CONFIG([
 				"the OpenAI-compatible driver's `maxTokens` must be a positive integer",
+			]);
+		}
+		if (
+			config.embeddingBatchSize !== undefined &&
+			!isCount(config.embeddingBatchSize)
+		) {
+			throw new E_POLARIS_INVALID_CONFIG([
+				"the OpenAI-compatible driver's `embeddingBatchSize` must be a positive integer",
 			]);
 		}
 		if (
@@ -272,20 +287,60 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		}
 	}
 
+	/**
+	 * Embed `request.inputs` in batches of `embeddingBatchSize`, one after the
+	 * other, and join the vectors back in input order.
+	 */
 	async #embed(
 		defaultModel: string,
 		request: EmbedRequest,
 		call: DriverCall,
 	): Promise<EmbedResponse> {
+		const size = this.#config.embeddingBatchSize ?? DEFAULT_EMBEDDING_BATCH;
+		const vectors: Float32Array[] = [];
+		let inputTokens = 0;
+		let model = request.model ?? defaultModel;
+		for (let start = 0; start < request.inputs.length; start += size) {
+			const batch = request.inputs.slice(start, start + size);
+			const answer = await this.#embedBatch(
+				request.model ?? defaultModel,
+				batch,
+				request.dimensions,
+				call,
+			);
+			if (answer.vectors.length !== batch.length) {
+				throw new E_POLARIS_INVALID_RESPONSE([
+					this.provider,
+					`${answer.vectors.length} vectors for a batch of ${batch.length} inputs`,
+				]);
+			}
+			vectors.push(...answer.vectors);
+			inputTokens += answer.inputTokens;
+			model = answer.model;
+		}
+		// polaris then checks that every vector has this length, across batches.
+		return {
+			provider: this.provider,
+			model,
+			dimensions: vectors[0]?.length ?? 0,
+			vectors,
+			usage: { inputTokens },
+		};
+	}
+
+	async #embedBatch(
+		model: string,
+		inputs: readonly string[],
+		dimensions: number | undefined,
+		call: DriverCall,
+	): Promise<{ model: string; vectors: Float32Array[]; inputTokens: number }> {
 		const response = await this.#post(
 			"/embeddings",
 			{
-				model: request.model ?? defaultModel,
-				input: [...request.inputs],
+				model,
+				input: [...inputs],
 				encoding_format: "float",
-				...(request.dimensions !== undefined
-					? { dimensions: request.dimensions }
-					: {}),
+				...(dimensions !== undefined ? { dimensions } : {}),
 			},
 			call,
 		);
@@ -311,14 +366,9 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		});
 		const usage = isRecord(body.usage) ? body.usage : {};
 		return {
-			provider: this.provider,
-			model:
-				typeof body.model === "string"
-					? body.model
-					: (request.model ?? defaultModel),
-			dimensions: vectors[0]?.length ?? 0,
+			model: typeof body.model === "string" ? body.model : model,
 			vectors,
-			usage: { inputTokens: count(usage.prompt_tokens) },
+			inputTokens: count(usage.prompt_tokens),
 		};
 	}
 

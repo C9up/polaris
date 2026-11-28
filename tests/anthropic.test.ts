@@ -398,6 +398,18 @@ describe("Anthropic request", () => {
 	});
 });
 
+describe("Anthropic embeddings", () => {
+	it("says it does not embed: Claude has no embedding model", async () => {
+		const { fetch, sent } = stub();
+		const c = claude(fetch);
+		expect(c.features.embeddings).toBe(false);
+		await expect(c.embed({ inputs: ["x"] })).rejects.toThrow(
+			/'anthropic' does not support embeddings/,
+		);
+		expect(sent).toHaveLength(0);
+	});
+});
+
 describe("Anthropic response", () => {
 	it("reads every block, keeping each one's origin", async () => {
 		const { fetch } = stub(
