@@ -6,6 +6,7 @@ import "./augmentations.js";
 
 export {
 	type BudgetConfig,
+	type BudgetPeriod,
 	type BudgetStore,
 	memoryBudgetStore,
 } from "./budget.js";
@@ -35,6 +36,12 @@ export {
 	type OpenAICompatibleConfig,
 	providers,
 } from "./providers.js";
+export {
+	type RedisBudgetClient,
+	type RedisBudgetStoreOptions,
+	type RedisBudgetTransaction,
+	redisBudgetStore,
+} from "./redis-budget.js";
 export {
 	addUsage,
 	createResponse,

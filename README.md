@@ -428,14 +428,19 @@ counts the input of a cached request at the write price) follow.
 
 ### Budgets
 
-A budget limits what a scope (a user, a tenant) may spend:
+A budget limits what a scope (a user, a tenant) may spend, here 5 CHF a month
+per user, counted across every instance of the application:
 
 ```ts
+import { redisBudgetStore } from '@c9up/polaris'
+import redis from '@c9up/quasar/services/main'
+
 defineConfig({
   // ...
   budget: {
     limit: (scope) => (scope.startsWith('user:') ? '5' : undefined),
-    store: redisBudgetStore, // `add(scope, amount)` must be atomic
+    period: 'month',
+    store: redisBudgetStore(() => redis.connection()),
   },
 })
 
@@ -453,8 +458,25 @@ the spend is what keeps requests sent at the same moment from passing the
 limit together. A failed request gives its reservation back; a stream the
 client left after it started keeps it, as the provider may bill it.
 
-The default store is in memory: one process, lost on restart. A scope with no
-limit is neither refused nor counted. A budget needs a price for the model
+`period` is `'day'` or `'month'`, in UTC: spend counts from the start of the
+current period and starts again at zero on the next. Without it, spend counts
+for as long as the store keeps it. A reservation stays on the period it was
+made in, so a request sent just before midnight settles into the day it
+reserved on, and the reservation of a process that died before settling goes
+with its period instead of holding the scope's spend for ever.
+
+The default store is in memory: one process, lost on restart.
+`redisBudgetStore(client, { prefix })` keeps spend in Redis, shared by every
+instance that talks to the same server; it takes a `@c9up/quasar` connection
+or an ioredis client as they are, or a function that answers one on each
+addition, so that a config read before the connections are booted can name it. It adds with `INCRBY`, exactly, in
+billionths of the currency, and expires a past period's key a day after the
+period ends, in the same transaction. Keys start with `polaris:budget:`
+unless `prefix` says otherwise. Another store implements
+`add(key, amount, expiresAt?)`: an atomic addition (an SQL
+`UPDATE … SET spent = spent + ?` does it), and, with a period, the time in
+epoch milliseconds after which the key may be dropped. A scope with no limit
+is neither refused nor counted. A budget needs a price for the model
 asked for, or the request is refused with `E_POLARIS_UNKNOWN_PRICE`: a budget
 cannot be kept for a model whose cost is unknown.
 

@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import { type BudgetStore, memoryBudgetStore } from "../src/budget.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	type BudgetStore,
+	memoryBudgetStore,
+	periodKey,
+} from "../src/budget.js";
 import * as errors from "../src/errors.js";
 import type { ExchangeEntry } from "../src/log.js";
 import { Polaris } from "../src/Polaris.js";
@@ -77,17 +81,21 @@ function manager(
 function recording(): BudgetStore & {
 	totals: Map<string, string>;
 	moves: string[];
+	expiries: Map<string, number | undefined>;
 } {
 	const inner = memoryBudgetStore();
 	const totals = new Map<string, string>();
 	const moves: string[] = [];
+	const expiries = new Map<string, number | undefined>();
 	return {
 		totals,
 		moves,
-		async add(scope, amount) {
+		expiries,
+		async add(key, amount, expiresAt) {
 			moves.push(amount);
-			const total = await inner.add(scope, amount);
-			totals.set(scope, total);
+			expiries.set(key, expiresAt);
+			const total = await inner.add(key, amount, expiresAt);
+			totals.set(key, total);
 			return total;
 		},
 	};
@@ -387,6 +395,125 @@ describe("estimates", () => {
 		const polaris = manager({}, { budget: { limit: { other: "0" }, store } });
 		await expect(polaris.chat(ask(), { scope: "free" })).resolves.toBeDefined();
 		expect(store.moves).toEqual([]);
+	});
+});
+
+describe("budget periods", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("names a period's key, and keeps it a day past the period's end", () => {
+		const day = 24 * 60 * 60 * 1000;
+		const late = Date.UTC(2026, 11, 31, 23, 59);
+		expect(periodKey("user:1", "month", late)).toEqual({
+			key: "user:1@2026-12",
+			expiresAt: Date.UTC(2027, 0, 1) + day,
+		});
+		expect(periodKey("user:1", "day", late)).toEqual({
+			key: "user:1@2026-12-31",
+			expiresAt: Date.UTC(2027, 0, 1) + day,
+		});
+		expect(periodKey("user:1", "day", Date.UTC(2027, 1, 3, 8))).toEqual({
+			key: "user:1@2027-02-03",
+			expiresAt: Date.UTC(2027, 1, 4) + day,
+		});
+		expect(periodKey("user:1", undefined, late)).toEqual({ key: "user:1" });
+	});
+
+	it("counts a monthly limit from the start of the month, and from zero on the next", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.UTC(2026, 11, 4, 12));
+		const store = recording();
+		const chat = vi.fn(async () => answer());
+		const polaris = manager(
+			{ chat },
+			{ budget: { limit: () => "0.035", period: "month", store } },
+		);
+
+		await polaris.chat(ask(), { scope: "user:1" });
+		await polaris.chat(ask(), { scope: "user:1" });
+		await expect(polaris.chat(ask(), { scope: "user:1" })).rejects.toThrow(
+			errors.E_POLARIS_BUDGET_EXCEEDED,
+		);
+		expect(store.totals.get("user:1@2026-12")).toBe("0.0228");
+		expect(store.expiries.get("user:1@2026-12")).toBe(Date.UTC(2027, 0, 2));
+
+		vi.setSystemTime(Date.UTC(2027, 0, 1, 0, 0, 1));
+		await polaris.chat(ask(), { scope: "user:1" });
+		expect(store.totals.get("user:1@2027-01")).toBe("0.0114");
+		expect(chat).toHaveBeenCalledTimes(3);
+	});
+
+	it("settles a request into the day it reserved on, even after midnight", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.UTC(2026, 11, 4, 23, 59, 59));
+		const store = recording();
+		const polaris = manager(
+			{
+				chat: async () => {
+					vi.setSystemTime(Date.UTC(2026, 11, 5, 0, 0, 1));
+					return answer();
+				},
+			},
+			{ budget: { limit: { s: "1" }, period: "day", store } },
+		);
+		await polaris.chat(ask(), { scope: "s" });
+		expect(store.totals.get("s@2026-12-04")).toBe("0.0114");
+		expect(store.totals.has("s@2026-12-05")).toBe(false);
+	});
+
+	it("does not hold a dead reservation past its period", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.UTC(2026, 11, 4, 12));
+		const store = memoryBudgetStore();
+		// A process that reserved and died: the estimate is never settled.
+		const dead = manager(
+			{ chat: () => new Promise<never>(() => undefined) },
+			{ budget: { limit: { s: "0.02" }, period: "day", store } },
+		);
+		void dead.chat(ask(), { scope: "s" });
+		await vi.waitFor(async () =>
+			expect(Number(await store.add("s@2026-12-04", "0"))).toBeGreaterThan(0),
+		);
+
+		const alive = manager(
+			{},
+			{ budget: { limit: { s: "0.02" }, period: "day", store } },
+		);
+		await expect(alive.chat(ask(), { scope: "s" })).rejects.toThrow(
+			errors.E_POLARIS_BUDGET_EXCEEDED,
+		);
+		vi.setSystemTime(Date.UTC(2026, 11, 5, 0, 0, 1));
+		await expect(alive.chat(ask(), { scope: "s" })).resolves.toBeDefined();
+	});
+
+	it("drops a key from memory once it expires", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(1_000);
+		const store = memoryBudgetStore();
+		await store.add("old", "5", 2_000);
+		await store.add("later", "1", 9_000);
+		await store.add("kept", "2");
+		vi.setSystemTime(2_000);
+		await store.add("other", "1", 3_000);
+		expect(await store.add("old", "0")).toBe("0");
+		expect(await store.add("later", "0", 9_000)).toBe("1");
+		expect(await store.add("kept", "0")).toBe("2");
+	});
+
+	it("refuses a period it does not know", () => {
+		expect(() =>
+			manager(
+				{},
+				{
+					budget: {
+						limit: {},
+						period: "week" as unknown as "day",
+					},
+				},
+			),
+		).toThrow(/budget.period must be 'day' or 'month'/);
 	});
 });
 

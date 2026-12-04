@@ -142,6 +142,12 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 				"a `budget` needs a `pricing` table to know what requests cost",
 			]);
 		}
+		const period: unknown = config.budget?.period;
+		if (period !== undefined && period !== "day" && period !== "month") {
+			throw new E_POLARIS_INVALID_CONFIG([
+				"budget.period must be 'day' or 'month'",
+			]);
+		}
 
 		this.#providers = providers;
 		this.#default = config.default;

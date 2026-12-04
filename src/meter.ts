@@ -119,6 +119,7 @@ export async function openTicket(
 				input.scope,
 				limit,
 				estimate,
+				config.budget.period,
 			);
 		}
 	}
