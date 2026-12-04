@@ -11,7 +11,7 @@ import {
 import { type ExtractRequest, type ExtractResult, extract } from "./extract.js";
 import { addCost, type MeterConfig, openTicket, type Ticket } from "./meter.js";
 import { scrub } from "./redact.js";
-import { addUsage, NO_USAGE } from "./response.js";
+import { addUsage, isTokenCount, isUsage, NO_USAGE } from "./response.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
 import {
 	ClientLeft,
@@ -23,6 +23,7 @@ import {
 	type StreamToResult,
 } from "./sse.js";
 import {
+	checkToolCalls,
 	type PolarisTool,
 	runToolCall,
 	runToolCalls,
@@ -75,6 +76,11 @@ export interface RunOptions extends CallOptions {
 	/** Requests sent at most, the first included. Default 8. */
 	readonly maxSteps?: number;
 	/**
+	 * Tool calls one reply may make. A reply with more is refused with
+	 * `E_POLARIS_TOO_MANY_TOOL_CALLS` and none of its calls runs. Default 32.
+	 */
+	readonly maxToolCalls?: number;
+	/**
 	 * Told of every failed tool call: invalid input, an unknown tool, a handler
 	 * that threw. The model only reads a short message; this gets the error.
 	 */
@@ -90,6 +96,8 @@ export interface RunResult {
 	readonly steps: number;
 	/** Tokens of every request of the run, added up. */
 	readonly usage: Usage;
+	/** A request of the run reported no usage, or usage that cannot be right. */
+	readonly usageUnknown?: boolean;
 	/** What every request of the run cost, added up, when each one is priced. */
 	readonly cost?: Cost;
 }
@@ -109,6 +117,7 @@ export type RunEvent =
 	| { readonly type: "done"; readonly result: RunResult };
 
 const DEFAULT_MAX_STEPS = 8;
+const DEFAULT_MAX_TOOL_CALLS = 32;
 
 export interface StreamToOptions extends CallOptions {
 	/** Put before every event name: `polaris.` sends `polaris.text`… Default none. */
@@ -155,7 +164,8 @@ interface PreparedCall {
  * Everything a request asks for is checked against what the driver declares
  * before anything is sent, so an unsupported feature fails the same way on
  * every provider. Every call runs under a deadline and a response size bound,
- * and an error that mentions the call's own key is replaced before it leaves.
+ * and an error that mentions a key the call sent (its own, the configured one,
+ * a credential header) is replaced before it leaves.
  */
 export class PolarisClient {
 	readonly #name: string;
@@ -292,7 +302,7 @@ export class PolarisClient {
 	 * returned as it is: its tool calls may be incomplete.
 	 */
 	async run(request: RunRequest, options: RunOptions = {}): Promise<RunResult> {
-		const maxSteps = stepsOf(options);
+		const { maxSteps, maxToolCalls } = limitsOf(options);
 		const tools = new Map(request.tools.map((tool) => [tool.name, tool]));
 		const signal = options.signal ?? new AbortController().signal;
 		const tally = new RunTally(request);
@@ -302,6 +312,7 @@ export class PolarisClient {
 			const calls = tally.add(response);
 			if (calls === "pause") continue;
 			if (calls.length === 0) return tally.result(response, step);
+			checkToolCalls(calls, maxToolCalls);
 			tally.answer(
 				await runToolCalls(calls, tools, signal, options.onToolError),
 			);
@@ -320,7 +331,7 @@ export class PolarisClient {
 		request: RunRequest,
 		options: RunOptions = {},
 	): AsyncGenerator<RunEvent, void, undefined> {
-		const maxSteps = stepsOf(options);
+		const { maxSteps, maxToolCalls } = limitsOf(options);
 		const tools = new Map(request.tools.map((tool) => [tool.name, tool]));
 		const stop = new AbortController();
 		const signal = options.signal
@@ -349,6 +360,7 @@ export class PolarisClient {
 					yield { type: "done", result: tally.result(response, step) };
 					return;
 				}
+				checkToolCalls(calls, maxToolCalls);
 
 				// Each result is announced as soon as its tool is done; they go
 				// back to the model in the order of the calls.
@@ -536,6 +548,9 @@ export class PolarisClient {
 		const cost = await ticket.finish({
 			model: response.model,
 			usage: { ...NO_USAGE, inputTokens: response.usage.inputTokens },
+			usageKnown:
+				response.usageUnknown !== true &&
+				isTokenCount(response.usage.inputTokens),
 			response,
 		});
 		return cost !== undefined ? { ...response, cost } : response;
@@ -575,6 +590,8 @@ export class PolarisClient {
 		const cost = await ticket.finish({
 			model: response.model,
 			usage: response.usage,
+			// A driver may build its response by hand: its counts are checked here too.
+			usageKnown: response.usageUnknown !== true && isUsage(response.usage),
 			responseId: response.id,
 			stopReason: response.stopReason,
 			response,
@@ -649,6 +666,7 @@ export class PolarisClient {
 					this.#options.fetch,
 					signal,
 					this.#options.maxResponseBytes,
+					this.#driver.provider,
 				),
 			},
 		};
@@ -663,19 +681,36 @@ export class PolarisClient {
 		if (options.signal?.aborted) return options.signal.reason;
 		if (prepared.deadline.aborted)
 			return new E_POLARIS_TIMEOUT([prepared.timeout]);
-		return scrub(error, this.#driver.provider, [prepared.call.apiKey]);
+		const secrets = [prepared.call.apiKey, ...(this.#driver.secrets ?? [])];
+		return scrub(
+			error,
+			this.#driver.provider,
+			// Shorter than a key, a value (a header's `1`) would garble every message.
+			secrets.filter(
+				(secret) => secret !== undefined && secret.length >= MIN_KEY_LENGTH,
+			),
+		);
 	}
 }
 
-/** The step bound of a run, checked. */
-function stepsOf(options: RunOptions): number {
+/** The bounds of a run, checked. */
+function limitsOf(options: RunOptions): {
+	maxSteps: number;
+	maxToolCalls: number;
+} {
 	const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
 	if (!isCount(maxSteps)) {
 		throw new E_POLARIS_INVALID_REQUEST([
 			"`maxSteps` must be a positive integer",
 		]);
 	}
-	return maxSteps;
+	const maxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
+	if (!isCount(maxToolCalls)) {
+		throw new E_POLARIS_INVALID_REQUEST([
+			"`maxToolCalls` must be a positive integer",
+		]);
+	}
+	return { maxSteps, maxToolCalls };
 }
 
 /** What a run has said and spent so far. */
@@ -686,6 +721,7 @@ class RunTally {
 	#usage: Usage = NO_USAGE;
 	#cost: Cost | undefined;
 	#priced = true;
+	#usageUnknown = false;
 
 	constructor(request: RunRequest) {
 		this.#request = request;
@@ -716,6 +752,7 @@ class RunTally {
 		this.#usage = addUsage(this.#usage, response.usage);
 		this.#cost = addCost(this.#cost, response.cost);
 		this.#priced = this.#priced && response.cost !== undefined;
+		this.#usageUnknown ||= response.usageUnknown === true;
 		this.#messages.push(response.message);
 		if (response.stopReason === "pause") return "pause";
 		return response.stopReason === "tool_use" ? response.toolCalls : [];
@@ -733,6 +770,7 @@ class RunTally {
 			messages: this.#messages,
 			steps,
 			usage: this.#usage,
+			...(this.#usageUnknown ? { usageUnknown: true } : {}),
 			...(this.#priced && cost !== undefined ? { cost } : {}),
 		};
 	}

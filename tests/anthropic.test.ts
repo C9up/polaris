@@ -4,7 +4,7 @@
  * in the API's own shapes. No request leaves the process.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as errors from "../src/errors.js";
 import { Polaris } from "../src/Polaris.js";
 import type { AnthropicConfig } from "../src/providers.js";
@@ -333,6 +333,19 @@ describe("Anthropic request", () => {
 			}),
 		).rejects.toThrow(/output schema cannot be sent to Claude/);
 		expect(sent).toHaveLength(0);
+	});
+
+	it("marks a negative usage unknown, so it cannot be priced as a credit", async () => {
+		const { fetch } = stub(
+			json({
+				...message([TEXT]),
+				usage: { input_tokens: -1_000_000, output_tokens: 20 },
+			}),
+		);
+		const response = await claude(fetch).chat(ask());
+		expect(response.usageUnknown).toBe(true);
+		expect(response.usage.inputTokens).toBe(0);
+		expect(response.usage.outputTokens).toBe(20);
 	});
 
 	it("uses the call's own key instead of the configured one", async () => {
@@ -779,6 +792,56 @@ describe("Anthropic errors and retries", () => {
 		await expect(
 			claude(fetch, { maxRetries: 0 }, { maxResponseBytes: 500 }).chat(ask()),
 		).rejects.toThrow(errors.E_POLARIS_RESPONSE_TOO_LARGE);
+	});
+
+	it("keeps the configured key, and the one the SDK reads from the environment, out of the error", async () => {
+		const echoing: Transport = async (_input, init) =>
+			json(
+				{
+					type: "error",
+					error: {
+						type: "authentication_error",
+						message: `invalid credentials: ${new Headers(init?.headers).get("authorization")}`,
+					},
+				},
+				401,
+			)();
+		const configured = await rejection(
+			claude(echoing, { maxRetries: 0 }).chat(ask()),
+		);
+		expect(configured).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+		expect(String(configured)).not.toContain(KEY);
+
+		vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-from-env-0003");
+		try {
+			const fromEnv = await rejection(
+				claude(echoing, { maxRetries: 0, apiKey: undefined }).chat(ask()),
+			);
+			expect(fromEnv).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+			const everything =
+				JSON.stringify(fromEnv) +
+				String(fromEnv) +
+				Reflect.get(Object(fromEnv), "stack");
+			expect(everything).not.toContain("sk-ant-from-env-0003");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("refuses a redirect: the prompt never goes to the other origin", async () => {
+		const { fetch, sent } = stub(
+			() =>
+				new Response(null, {
+					status: 307,
+					headers: { location: "https://elsewhere.test/v1/messages" },
+				}),
+		);
+		const error = await rejection(claude(fetch, { maxRetries: 0 }).chat(ask()));
+		expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_REJECTED);
+		expect(String(error)).toMatch(/which polaris does not follow/);
+		expect(sent.map((request) => new URL(request.url).host)).toEqual([
+			"api.anthropic.com",
+		]);
 	});
 });
 

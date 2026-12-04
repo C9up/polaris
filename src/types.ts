@@ -177,8 +177,9 @@ export type StopReason =
 	| "other";
 
 /**
- * Tokens a request used. Counts a provider does not report are 0. The three
- * input counts do not overlap, so each is billed at its own price.
+ * Tokens a request used. Counts a provider does not report are 0 (see
+ * `usageUnknown`). The three input counts do not overlap, so each is billed
+ * at its own price.
  */
 export interface Usage {
 	/** Input tokens billed at the full input price: neither read from nor written to a cache. */
@@ -206,6 +207,12 @@ export interface ChatResponse {
 	readonly toolCalls: readonly ToolCallPart[];
 	readonly stopReason: StopReason;
 	readonly usage: Usage;
+	/**
+	 * The provider reported no token counts, or counts that cannot be right
+	 * (negative, fractional): `usage` holds 0 where it had nothing usable, the
+	 * response has no `cost`, and a budget keeps the call's estimate.
+	 */
+	readonly usageUnknown?: boolean;
 	/** What the request cost, when the config has a price for the model. */
 	readonly cost?: Cost;
 }
@@ -236,6 +243,11 @@ export interface EmbedResponse {
 	/** One vector per input, in input order. */
 	readonly vectors: readonly Float32Array[];
 	readonly usage: { readonly inputTokens: number };
+	/**
+	 * The provider reported no token count, or one that cannot be right: the
+	 * response has no `cost`, and a budget keeps the call's estimate.
+	 */
+	readonly usageUnknown?: boolean;
 	/** What the request cost, when the config has a price for the model. */
 	readonly cost?: Cost;
 }
@@ -292,6 +304,12 @@ export interface PolarisDriver {
 	 * before it is sent (a budget needs it).
 	 */
 	readonly defaults?: DriverDefaults;
+	/**
+	 * The credentials the driver sends on its own: its configured key, one it
+	 * reads from the environment, the values of headers it was given. polaris
+	 * keeps them out of the errors it raises, as it does a per-call key.
+	 */
+	readonly secrets?: readonly string[];
 	chat(request: ChatRequest, call: DriverCall): Promise<ChatResponse>;
 	stream?(request: ChatRequest, call: DriverCall): AsyncIterable<StreamEvent>;
 	embed?(request: EmbedRequest, call: DriverCall): Promise<EmbedResponse>;

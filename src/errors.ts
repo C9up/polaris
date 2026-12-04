@@ -84,6 +84,16 @@ export const E_POLARIS_TOO_MANY_STEPS = createError<[number]>(
 	"E_POLARIS_TOO_MANY_STEPS",
 );
 
+/**
+ * One reply called more tools than the run allows: none of its calls ran.
+ * A model steered by what it read could otherwise fire a side-effecting tool
+ * thousands of times at once.
+ */
+export const E_POLARIS_TOO_MANY_TOOL_CALLS = createError<[number, number]>(
+	"[polaris] the model called %d tools in one reply, more than the %d allowed; none ran.",
+	"E_POLARIS_TOO_MANY_TOOL_CALLS",
+);
+
 /** A stream ended without its final `done` event. */
 export const E_POLARIS_STREAM_INCOMPLETE = createError<[string]>(
 	"[polaris] the stream from '%s' ended before its final response.",

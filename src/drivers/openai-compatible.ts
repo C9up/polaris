@@ -15,7 +15,11 @@ import {
 	E_POLARIS_PROVIDER_UNREACHABLE,
 	E_POLARIS_STREAM_INCOMPLETE,
 } from "../errors.js";
-import { createResponse } from "../response.js";
+import {
+	createResponse,
+	isTokenCount,
+	type ResponseInput,
+} from "../response.js";
 import type {
 	AssistantPart,
 	ChatRequest,
@@ -31,7 +35,6 @@ import type {
 	StopReason,
 	StreamEvent,
 	ToolCallPart,
-	Usage,
 	UserPart,
 } from "../types.js";
 import { errorForStatus } from "./status.js";
@@ -44,6 +47,14 @@ const MAX_RETRY_DELAY = 60_000;
 const BASE_RETRY_DELAY = 500;
 /** Inputs per embedding request: well under OpenAI's 2048, for services that take fewer. */
 const DEFAULT_EMBEDDING_BATCH = 128;
+/**
+ * The most tool calls one reply is read with. Far above what a run lets
+ * through (`maxToolCalls`): this only stops a broken or hostile reply from
+ * growing without end while it is read.
+ */
+const MAX_REPLY_TOOL_CALLS = 256;
+/** The longest server-sent event read, in characters: a chunk is far shorter. */
+const MAX_EVENT_LENGTH = 4 * 1024 * 1024;
 
 export interface OpenAICompatibleConfig {
 	/** The API's base URL, up to and including `/v1`: `http://localhost:11434/v1`. */
@@ -127,7 +138,7 @@ interface StreamState {
 	reasoning: string;
 	calls: Map<number, PartialCall>;
 	finish: string | undefined;
-	usage: Usage | undefined;
+	usage: ResponseInput["usage"];
 	done: boolean;
 }
 
@@ -135,6 +146,8 @@ class OpenAICompatibleDriver implements PolarisDriver {
 	readonly provider: string;
 	readonly features: DriverFeatures;
 	readonly defaults: DriverDefaults;
+	/** The configured key and every header value: an `api-key`, a gateway token... */
+	readonly secrets: readonly string[];
 	readonly embed?: (
 		request: EmbedRequest,
 		call: DriverCall,
@@ -190,6 +203,10 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
 			streamMaxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
 		};
+		this.secrets = [
+			...(config.apiKey !== undefined ? [config.apiKey] : []),
+			...Object.values(config.headers ?? {}),
+		];
 		const embeddingModel = config.embeddingModel;
 		if (embeddingModel !== undefined) {
 			this.embed = (request, call) =>
@@ -230,7 +247,7 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			usage: undefined,
 			done: false,
 		};
-		for await (const data of serverSentData(response.body)) {
+		for await (const data of serverSentData(response.body, this.provider)) {
 			if (data === "[DONE]") {
 				state.done = true;
 				break;
@@ -293,6 +310,8 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		for (const fragment of list(delta.tool_calls)) {
 			if (!isRecord(fragment)) continue;
 			const index = typeof fragment.index === "number" ? fragment.index : 0;
+			if (!state.calls.has(index))
+				checkCallCount(state.calls.size + 1, this.provider);
 			const partial = state.calls.get(index) ?? {
 				id: "",
 				name: "",
@@ -320,6 +339,7 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		const size = this.#config.embeddingBatchSize ?? DEFAULT_EMBEDDING_BATCH;
 		const vectors: Float32Array[] = [];
 		let inputTokens = 0;
+		let usageUnknown = false;
 		let model = request.model ?? defaultModel;
 		for (let start = 0; start < request.inputs.length; start += size) {
 			const batch = request.inputs.slice(start, start + size);
@@ -336,7 +356,8 @@ class OpenAICompatibleDriver implements PolarisDriver {
 				]);
 			}
 			vectors.push(...answer.vectors);
-			inputTokens += answer.inputTokens;
+			if (isTokenCount(answer.inputTokens)) inputTokens += answer.inputTokens;
+			else usageUnknown = true;
 			model = answer.model;
 		}
 		// polaris then checks that every vector has this length, across batches.
@@ -346,6 +367,7 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			dimensions: vectors[0]?.length ?? 0,
 			vectors,
 			usage: { inputTokens },
+			...(usageUnknown ? { usageUnknown } : {}),
 		};
 	}
 
@@ -354,7 +376,7 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		inputs: readonly string[],
 		dimensions: number | undefined,
 		call: DriverCall,
-	): Promise<{ model: string; vectors: Float32Array[]; inputTokens: number }> {
+	): Promise<{ model: string; vectors: Float32Array[]; inputTokens: unknown }> {
 		const response = await this.#post(
 			"/embeddings",
 			{
@@ -385,11 +407,11 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			}
 			return Float32Array.from(numbers);
 		});
-		const usage = isRecord(body.usage) ? body.usage : {};
 		return {
 			model: typeof body.model === "string" ? body.model : model,
 			vectors,
-			inputTokens: count(usage.prompt_tokens),
+			// As reported: `#embed` adds it up only when it can be a count.
+			inputTokens: isRecord(body.usage) ? body.usage.prompt_tokens : undefined,
 		};
 	}
 
@@ -534,22 +556,22 @@ class OpenAICompatibleDriver implements PolarisDriver {
 				"the reply has no message",
 			]);
 		}
-		const calls = list(message.tool_calls)
-			.filter(isRecord)
-			.map((raw) => {
-				const fn = isRecord(raw.function) ? raw.function : {};
-				const extra: Record<string, unknown> = {};
-				keepExtraFields(raw, extra);
-				return toToolCall(
-					{
-						id: typeof raw.id === "string" ? raw.id : "",
-						name: typeof fn.name === "string" ? fn.name : "",
-						arguments: typeof fn.arguments === "string" ? fn.arguments : "",
-						extra,
-					},
-					this.provider,
-				);
-			});
+		const rawCalls = list(message.tool_calls);
+		checkCallCount(rawCalls.length, this.provider);
+		const calls = rawCalls.filter(isRecord).map((raw) => {
+			const fn = isRecord(raw.function) ? raw.function : {};
+			const extra: Record<string, unknown> = {};
+			keepExtraFields(raw, extra);
+			return toToolCall(
+				{
+					id: typeof raw.id === "string" ? raw.id : "",
+					name: typeof fn.name === "string" ? fn.name : "",
+					arguments: typeof fn.arguments === "string" ? fn.arguments : "",
+					extra,
+				},
+				this.provider,
+			);
+		});
 		const text = typeof message.content === "string" ? message.content : "";
 		return createResponse({
 			id: typeof body.id === "string" ? body.id : "",
@@ -565,7 +587,7 @@ class OpenAICompatibleDriver implements PolarisDriver {
 					: undefined,
 				calls.length > 0,
 			),
-			usage: isRecord(body.usage) ? toUsage(body.usage) : undefined,
+			usage: toUsage(body.usage),
 		});
 	}
 }
@@ -732,15 +754,25 @@ function toStopReason(
 	}
 }
 
-function toUsage(usage: Record<string, unknown>): Usage {
+/**
+ * The usage of a reply, as reported: `createResponse` checks the counts, and
+ * marks the response's usage unknown when one cannot be right. A body with
+ * no `prompt_tokens` reported none.
+ */
+function toUsage(usage: unknown): ResponseInput["usage"] {
+	if (!isRecord(usage) || usage.prompt_tokens === undefined) return undefined;
 	const details = isRecord(usage.prompt_tokens_details)
 		? usage.prompt_tokens_details
 		: {};
-	// `prompt_tokens` counts the cached tokens too; polaris's input count does not.
-	const cached = count(details.cached_tokens);
+	// `prompt_tokens` counts the cached tokens too; polaris's input count does
+	// not. More cached tokens than prompt tokens leaves a negative count.
+	const cached = details.cached_tokens ?? 0;
 	return {
-		inputTokens: Math.max(0, count(usage.prompt_tokens) - cached),
-		outputTokens: count(usage.completion_tokens),
+		inputTokens:
+			typeof usage.prompt_tokens === "number" && typeof cached === "number"
+				? usage.prompt_tokens - cached
+				: usage.prompt_tokens,
+		outputTokens: usage.completion_tokens,
 		cacheReadTokens: cached,
 		cacheWriteTokens: 0,
 	};
@@ -792,42 +824,77 @@ function parseJson(text: string, provider: string): Record<string, unknown> {
 	return value;
 }
 
-/** The `data:` payloads of a server-sent event stream, lines rejoined across chunks. */
+/**
+ * The `data:` payloads of a server-sent event stream, lines rejoined across
+ * chunks. Linear in the stream's size: a line still open is kept in pieces,
+ * joined once its end arrives, and only the text just received is searched
+ * for a line end. An event longer than {@link MAX_EVENT_LENGTH} is refused:
+ * one chunk of a reply is never that long, and holding it would only feed a
+ * runaway or hostile stream.
+ */
 async function* serverSentData(
 	body: ReadableStream<Uint8Array>,
+	provider: string,
 ): AsyncGenerator<string> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
-	let buffer = "";
+	let pending: string[] = [];
 	let data: string[] = [];
-	const lines = function* (final: boolean): Generator<string> {
-		let newline = buffer.indexOf("\n");
-		while (newline !== -1) {
-			const line = buffer.slice(0, newline).replace(/\r$/, "");
-			buffer = buffer.slice(newline + 1);
-			if (line === "") {
-				if (data.length > 0) yield data.join("\n");
-				data = [];
-			} else if (line.startsWith("data:")) {
-				data.push(line.slice(5).replace(/^ /, ""));
-			}
-			newline = buffer.indexOf("\n");
+	// Characters held for the event being read: its data lines and the open line.
+	let held = 0;
+	const hold = (length: number): void => {
+		held += length;
+		if (held > MAX_EVENT_LENGTH) {
+			throw new E_POLARIS_INVALID_RESPONSE([
+				provider,
+				`a server-sent event is longer than ${MAX_EVENT_LENGTH} characters`,
+			]);
 		}
-		if (final) {
-			if (buffer.startsWith("data:"))
-				data.push(buffer.slice(5).replace(/^ /, ""));
-			if (data.length > 0) yield data.join("\n");
+	};
+	// One whole line; the event's payload when the line ends it.
+	const line = (raw: string): string | undefined => {
+		const text = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+		if (text === "") {
+			const event = data.length > 0 ? data.join("\n") : undefined;
+			data = [];
+			held = 0;
+			return event;
+		}
+		if (text.startsWith("data:")) {
+			data.push(text.slice(text.startsWith("data: ") ? 6 : 5));
+		} else {
+			// A comment or another field: not part of the event's payload.
+			held -= raw.length;
+		}
+		return undefined;
+	};
+	const read = function* (text: string): Generator<string> {
+		let start = 0;
+		let newline = text.indexOf("\n");
+		while (newline !== -1) {
+			hold(newline - start);
+			pending.push(text.slice(start, newline));
+			const event = line(pending.join(""));
+			pending = [];
+			if (event !== undefined) yield event;
+			start = newline + 1;
+			newline = text.indexOf("\n", start);
+		}
+		if (start < text.length) {
+			hold(text.length - start);
+			pending.push(text.slice(start));
 		}
 	};
 	try {
 		while (true) {
 			const { value, done } = await reader.read();
 			if (done) break;
-			buffer += decoder.decode(value, { stream: true });
-			yield* lines(false);
+			yield* read(decoder.decode(value, { stream: true }));
 		}
-		buffer += decoder.decode();
-		yield* lines(true);
+		yield* read(decoder.decode());
+		// The stream may end without the blank line that closes its last event.
+		if (pending.length > 0) line(pending.join(""));
+		if (data.length > 0) yield data.join("\n");
 	} finally {
 		await reader.cancel().catch(() => undefined);
 	}
@@ -882,6 +949,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function checkCallCount(count: number, provider: string): void {
+	if (count > MAX_REPLY_TOOL_CALLS) {
+		throw new E_POLARIS_INVALID_RESPONSE([
+			provider,
+			`the reply calls more than ${MAX_REPLY_TOOL_CALLS} tools`,
+		]);
+	}
+}
+
 function list(value: unknown): unknown[] {
 	return Array.isArray(value) ? value : [];
 }
@@ -889,12 +965,6 @@ function list(value: unknown): unknown[] {
 function first(value: unknown): Record<string, unknown> | undefined {
 	const head: unknown = list(value)[0];
 	return isRecord(head) ? head : undefined;
-}
-
-function count(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0
-		? value
-		: 0;
 }
 
 function isCount(value: number): boolean {

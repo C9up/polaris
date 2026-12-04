@@ -12,6 +12,7 @@ import type { BetaMessageStreamParams } from "@anthropic-ai/sdk/resources/beta/m
 import {
 	E_POLARIS_INVALID_CONFIG,
 	E_POLARIS_INVALID_REQUEST,
+	E_POLARIS_PROVIDER_REJECTED,
 	E_POLARIS_PROVIDER_UNREACHABLE,
 	E_POLARIS_RESPONSE_TOO_LARGE,
 } from "../errors.js";
@@ -130,6 +131,19 @@ class AnthropicDriver implements PolarisDriver {
 	readonly features = FEATURES;
 	readonly defaults: DriverDefaults;
 	readonly #config: AnthropicConfig;
+
+	/**
+	 * The configured key, and the credentials the SDK reads from the
+	 * environment when there is none, read when an error is scrubbed.
+	 */
+	get secrets(): readonly string[] {
+		const env = typeof process === "undefined" ? undefined : process.env;
+		return [
+			this.#config.apiKey,
+			env?.ANTHROPIC_API_KEY,
+			env?.ANTHROPIC_AUTH_TOKEN,
+		].filter((secret): secret is string => typeof secret === "string");
+	}
 
 	constructor(config: AnthropicConfig) {
 		if (typeof config.model !== "string" || config.model.trim() === "") {
@@ -427,12 +441,17 @@ function toResponse(message: Anthropic.Beta.BetaMessage): ChatResponse {
 		model: message.model,
 		content: message.content.map(toPart),
 		stopReason: toStopReason(message.stop_reason),
-		usage: {
-			inputTokens: message.usage.input_tokens,
-			outputTokens: message.usage.output_tokens,
-			cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
-			cacheWriteTokens: message.usage.cache_creation_input_tokens ?? 0,
-		},
+		// As reported: `createResponse` checks the counts. A gateway speaking the
+		// API may leave usage out, whatever the SDK's types say.
+		usage:
+			typeof message.usage === "object" && message.usage !== null
+				? {
+						inputTokens: message.usage.input_tokens,
+						outputTokens: message.usage.output_tokens,
+						cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
+						cacheWriteTokens: message.usage.cache_creation_input_tokens ?? 0,
+					}
+				: undefined,
 	});
 }
 
@@ -487,8 +506,11 @@ function toStopReason(
 
 /** The polaris error for what the SDK raised. */
 function toPolarisError(sdk: Sdk, error: unknown): unknown {
-	// polaris's own bounds, which the SDK wraps when they fire inside `fetch`.
-	const bound = findCause(error, E_POLARIS_RESPONSE_TOO_LARGE);
+	// polaris's own bounds, which the SDK wraps when they fire inside `fetch`:
+	// the response size, and a redirect refused.
+	const bound =
+		findCause(error, E_POLARIS_RESPONSE_TOO_LARGE) ??
+		findCause(error, E_POLARIS_PROVIDER_REJECTED);
 	if (bound !== undefined) return bound;
 	// A cancelled call: polaris reports it from the signal.
 	if (error instanceof sdk.APIUserAbortError) return error;

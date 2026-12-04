@@ -86,6 +86,29 @@ function sink() {
 }
 
 describe("streamRun", () => {
+	it("refuses a reply that calls more tools than maxToolCalls, and runs none of them", async () => {
+		const { polaris, fake } = app();
+		fake.reply({
+			toolCalls: Array.from({ length: 3 }, () => ({
+				name: "canton_rule",
+				input: { canton: "GE" },
+			})),
+		});
+		const handler = vi.fn(() => "sent");
+		const seen: RunEvent[] = [];
+		await expect(
+			(async () => {
+				for await (const event of polaris.streamRun(
+					{ ...ask(), tools: [cantonRule(handler)] },
+					{ maxToolCalls: 2 },
+				))
+					seen.push(event);
+			})(),
+		).rejects.toThrow(errors.E_POLARIS_TOO_MANY_TOOL_CALLS);
+		expect(handler).not.toHaveBeenCalled();
+		expect(seen.some((event) => event.type === "tool_result")).toBe(false);
+	});
+
 	it("yields every step's events and each tool result, and ends with what run() returns", async () => {
 		const script = (fake: ReturnType<typeof app>["fake"]) =>
 			fake

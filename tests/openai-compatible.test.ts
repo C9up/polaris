@@ -541,6 +541,148 @@ describe("OpenAI-compatible stream", () => {
 		expect(sent[0]?.body.stream_options).toBeUndefined();
 	});
 
+	it("marks the usage of a stream that reported none unknown, rather than free", async () => {
+		const { fetch } = stub(
+			sse([
+				{
+					choices: [
+						{ index: 0, delta: { content: "x" }, finish_reason: "stop" },
+					],
+				},
+			]),
+		);
+		const seen = await collect(
+			provider(fetch, { streamUsage: false }).stream(ask()),
+		);
+		const done = seen.at(-1);
+		const response = done?.type === "done" ? done.response : undefined;
+		expect(response?.usageUnknown).toBe(true);
+		expect(response?.usage.inputTokens).toBe(0);
+	});
+
+	it.each([
+		["no usage", undefined],
+		[
+			"more cached tokens than prompt tokens",
+			{
+				prompt_tokens: 2,
+				completion_tokens: 1,
+				prompt_tokens_details: { cached_tokens: 9 },
+			},
+		],
+		["a negative count", { prompt_tokens: 5, completion_tokens: -40 }],
+		[
+			"a count that is not a number",
+			{ prompt_tokens: "5", completion_tokens: 1 },
+		],
+	])("marks a reply's usage unknown on %s", async (_case, usage) => {
+		const { fetch } = stub(
+			json(completion({ content: "ok" }, "stop", { usage })),
+		);
+		const response = await provider(fetch).chat(ask());
+		expect(response.usageUnknown).toBe(true);
+		expect(Object.values(response.usage).every((n) => n >= 0)).toBe(true);
+	});
+
+	it("keeps a reply's reported usage known", async () => {
+		const { fetch } = stub(json(completion({ content: "ok" })));
+		const response = await provider(fetch).chat(ask());
+		expect(response.usageUnknown).toBeUndefined();
+		expect(response.usage).toEqual({
+			inputTokens: 8,
+			outputTokens: 7,
+			cacheReadTokens: 4,
+			cacheWriteTokens: 0,
+		});
+	});
+
+	/** One `data:` event of `size` characters of content, sent in 1 KiB pieces. */
+	function longEvent(size: number) {
+		return () => {
+			const chunk = {
+				choices: [
+					{
+						index: 0,
+						delta: { content: "a".repeat(size) },
+						finish_reason: "stop",
+					},
+				],
+			};
+			const text = `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`;
+			const bytes = new TextEncoder().encode(text);
+			let offset = 0;
+			const body = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					if (offset >= bytes.length) {
+						controller.close();
+						return;
+					}
+					controller.enqueue(bytes.slice(offset, offset + 1024));
+					offset += 1024;
+				},
+			});
+			return new Response(body, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+	}
+
+	it("reads a long line sent in small pieces in time linear in its length", async () => {
+		const size = 3_500_000;
+		const { fetch } = stub(longEvent(size));
+		const started = performance.now();
+		const seen = await collect(provider(fetch).stream(ask()));
+		const elapsed = performance.now() - started;
+		const done = seen.at(-1);
+		expect(done?.type === "done" ? done.response.text.length : 0).toBe(size);
+		// Re-searching the whole line on each piece took about 1.8 s here.
+		expect(elapsed).toBeLessThan(1_000);
+	});
+
+	it("refuses a server-sent event longer than 4 MiB rather than holding it", async () => {
+		const { fetch } = stub(longEvent(4 * 1024 * 1024));
+		await expect(collect(provider(fetch).stream(ask()))).rejects.toThrow(
+			/a server-sent event is longer than/,
+		);
+	});
+
+	it("stops reading a stream whose tool calls run past 256 distinct indexes", async () => {
+		const fragments = Array.from({ length: 257 }, (_, index) => ({
+			choices: [
+				{
+					index: 0,
+					delta: {
+						tool_calls: [
+							{
+								index,
+								id: `c${index}`,
+								function: { name: "t", arguments: "{}" },
+							},
+						],
+					},
+				},
+			],
+		}));
+		const { fetch } = stub(sse(fragments));
+		await expect(collect(provider(fetch).stream(ask()))).rejects.toThrow(
+			/calls more than 256 tools/,
+		);
+	});
+
+	it("refuses a reply with more than 256 tool calls", async () => {
+		const tool_calls = Array.from({ length: 257 }, (_, i) => ({
+			id: `c${i}`,
+			type: "function",
+			function: { name: "t", arguments: "{}" },
+		}));
+		const { fetch } = stub(
+			json(completion({ content: null, tool_calls }, "tool_calls")),
+		);
+		await expect(provider(fetch).chat(ask())).rejects.toThrow(
+			errors.E_POLARIS_INVALID_RESPONSE,
+		);
+	});
+
 	it("raises E_POLARIS_STREAM_INCOMPLETE when the stream stops before it finished", async () => {
 		const { fetch } = stub(
 			sse([{ choices: [{ index: 0, delta: { content: "cut" } }] }], {
@@ -649,6 +791,45 @@ describe("OpenAI-compatible errors and retries", () => {
 			/rejected the request: Bad Gateway/,
 		);
 	});
+
+	it("refuses a redirect without sending the request on", async () => {
+		const { fetch, sent } = stub(
+			() =>
+				new Response(null, {
+					status: 307,
+					headers: { location: "https://elsewhere.test/v1/chat/completions" },
+				}),
+		);
+		const error = await rejection(provider(fetch).chat(ask()));
+		expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_REJECTED);
+		expect(String(error)).toMatch(/which polaris does not follow/);
+		expect(sent).toHaveLength(1);
+	});
+
+	/** A gateway that copies the credential it received into its error. */
+	const echoing: Transport = async (_input, init) => {
+		const headers = new Headers(init?.headers);
+		const received = `${headers.get("authorization")} ${headers.get("api-key")}`;
+		return json({ error: { message: `Invalid key: ${received}` } }, 401)();
+	};
+
+	it.each([
+		["the configured key", "sk-config-key-0001"],
+		["a credential header", "AZURE-SECRET-0001"],
+	])("keeps %s out of the error", async (_label, secret) => {
+		const error = await rejection(
+			provider(echoing, { headers: { "api-key": "AZURE-SECRET-0001" } }).chat(
+				ask(),
+			),
+		);
+		expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+		const everything =
+			JSON.stringify(error) +
+			String(error) +
+			Reflect.get(Object(error), "stack");
+		expect(everything).not.toContain(secret);
+		expect(everything).toContain("[redacted]");
+	});
 });
 
 describe("OpenAI-compatible embeddings", () => {
@@ -688,6 +869,25 @@ describe("OpenAI-compatible embeddings", () => {
 			dimensions: 2,
 			usage: { inputTokens: 6 },
 		});
+	});
+
+	it.each([
+		["no usage", {}],
+		["a negative count", { usage: { prompt_tokens: -6 } }],
+	])("marks an embedding's usage unknown on %s", async (_case, usage) => {
+		const { fetch } = stub(
+			json({
+				object: "list",
+				model: "bge-m3",
+				data: [{ index: 0, embedding: [0.1] }],
+				...usage,
+			}),
+		);
+		const response = await provider(fetch, { embeddingModel: "bge-m3" }).embed({
+			inputs: ["a"],
+		});
+		expect(response.usageUnknown).toBe(true);
+		expect(response.usage.inputTokens).toBe(0);
 	});
 
 	it("does not embed without an embedding model", async () => {

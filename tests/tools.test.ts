@@ -374,4 +374,37 @@ describe("run", () => {
 			polaris.run({ ...ask(), tools: [] }, { maxSteps: 0 }),
 		).rejects.toThrow(errors.E_POLARIS_INVALID_REQUEST);
 	});
+
+	it("refuses a reply that calls more tools than maxToolCalls, and runs none of them", async () => {
+		const handler = vi.fn(() => "sent");
+		const calls = (count: number) =>
+			Array.from({ length: count }, (_, i) =>
+				call({ canton: "GE" }, "canton_rule", `call_${i}`),
+			);
+		const { polaris } = scripted(turn("tool_use", calls(33)));
+		await expect(
+			polaris.run({ ...ask(), tools: [cantonRule(handler)] }),
+		).rejects.toThrow(errors.E_POLARIS_TOO_MANY_TOOL_CALLS);
+		expect(handler).not.toHaveBeenCalled();
+
+		const within = scripted(
+			turn("tool_use", calls(3)),
+			turn("end", [], "done"),
+		);
+		await within.polaris.run(
+			{ ...ask(), tools: [cantonRule(handler)] },
+			{ maxToolCalls: 3 },
+		);
+		expect(handler).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([0, -1, 1.5, Number.NaN])(
+		"refuses a maxToolCalls of %s",
+		async (maxToolCalls) => {
+			const { polaris } = scripted();
+			await expect(
+				polaris.run({ ...ask(), tools: [] }, { maxToolCalls }),
+			).rejects.toThrow(/`maxToolCalls` must be a positive integer/);
+		},
+	);
 });

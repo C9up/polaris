@@ -1,3 +1,4 @@
+import { createServer, type Server } from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import * as errors from "../src/errors.js";
 import { boundFetch, untilAborted } from "../src/transport.js";
@@ -28,6 +29,7 @@ describe("boundFetch", () => {
 			base,
 			call.signal,
 			100,
+			"test",
 		)("https://x.test", { signal: own.signal });
 
 		expect(received?.aborted).toBe(false);
@@ -42,7 +44,12 @@ describe("boundFetch", () => {
 			new Response(body, { headers: { "content-length": "1000" } });
 
 		const error = await rejection(
-			boundFetch(base, new AbortController().signal, 100)("https://x.test"),
+			boundFetch(
+				base,
+				new AbortController().signal,
+				100,
+				"test",
+			)("https://x.test"),
 		);
 		expect(error).toBeInstanceOf(errors.E_POLARIS_RESPONSE_TOO_LARGE);
 		expect(cancel).toHaveBeenCalled();
@@ -55,6 +62,7 @@ describe("boundFetch", () => {
 			base,
 			new AbortController().signal,
 			10,
+			"test",
 		)("https://x.test");
 		await expect(response.text()).rejects.toThrow(
 			errors.E_POLARIS_RESPONSE_TOO_LARGE,
@@ -71,6 +79,7 @@ describe("boundFetch", () => {
 			base,
 			new AbortController().signal,
 			100,
+			"test",
 		)("https://x.test");
 		expect(response.status).toBe(201);
 		expect(response.headers.get("x-request-id")).toBe("r-1");
@@ -83,10 +92,86 @@ describe("boundFetch", () => {
 			async () => original,
 			new AbortController().signal,
 			1,
+			"test",
 		)("https://x.test");
 		expect(response).toBe(original);
 	});
+
+	it("asks the transport not to follow redirects", async () => {
+		let redirect: RequestRedirect | undefined;
+		const base: Transport = async (_input, init) => {
+			redirect = init?.redirect;
+			return new Response("ok");
+		};
+		await boundFetch(
+			base,
+			new AbortController().signal,
+			100,
+			"test",
+		)("https://x.test", { redirect: "follow" });
+		expect(redirect).toBe("manual");
+	});
+
+	it("refuses a redirect, never reaching the other origin with the headers and the prompt", async () => {
+		const reached: string[] = [];
+		const other = createServer((request, response) => {
+			reached.push(String(request.headers["api-key"]));
+			response.end("{}");
+		});
+		const configured = createServer((_request, response) => {
+			response.writeHead(307, { location: `${origin(other)}/v1/chat` });
+			response.end();
+		});
+		await listen(other);
+		await listen(configured);
+		try {
+			const error = await rejection(
+				boundFetch(
+					fetch,
+					new AbortController().signal,
+					100,
+					"test",
+				)(`${origin(configured)}/v1/chat`, {
+					method: "POST",
+					headers: { "api-key": "SECRET-KEY-123" },
+					body: "private prompt",
+				}),
+			);
+			expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_REJECTED);
+			expect(String(error)).toContain("HTTP 307");
+			expect(reached).toEqual([]);
+		} finally {
+			other.close();
+			configured.close();
+		}
+	});
+
+	it("refuses an opaque redirect, what a browser hands back", async () => {
+		const opaque = Response.error();
+		Object.defineProperty(opaque, "type", { value: "opaqueredirect" });
+		const error = await rejection(
+			boundFetch(
+				async () => opaque,
+				new AbortController().signal,
+				100,
+				"test",
+			)("https://x.test"),
+		);
+		expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_REJECTED);
+	});
 });
+
+function listen(server: Server): Promise<void> {
+	return new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+}
+
+function origin(server: Server): string {
+	const address = server.address();
+	if (address === null || typeof address === "string") {
+		throw new Error("the server is not listening on a port");
+	}
+	return `http://127.0.0.1:${address.port}`;
+}
 
 describe("untilAborted", () => {
 	it("settles with the promise while the signal holds", async () => {

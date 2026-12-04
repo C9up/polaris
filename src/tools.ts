@@ -8,6 +8,7 @@
 import {
 	E_POLARIS_INVALID_REQUEST,
 	E_POLARIS_TOO_MANY_STEPS,
+	E_POLARIS_TOO_MANY_TOOL_CALLS,
 } from "./errors.js";
 import {
 	describeIssues,
@@ -174,4 +175,14 @@ export function runToolCalls(
 /** The error a run raises when it is still calling tools at its last step. */
 export function tooManySteps(maxSteps: number): Error {
 	return new E_POLARIS_TOO_MANY_STEPS([maxSteps]);
+}
+
+/** Refuse a reply that calls more tools than `maxToolCalls`, before any runs. */
+export function checkToolCalls(
+	calls: readonly unknown[],
+	maxToolCalls: number,
+): void {
+	if (calls.length > maxToolCalls) {
+		throw new E_POLARIS_TOO_MANY_TOOL_CALLS([calls.length, maxToolCalls]);
+	}
 }

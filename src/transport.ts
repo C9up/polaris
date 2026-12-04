@@ -1,12 +1,20 @@
-import { E_POLARIS_RESPONSE_TOO_LARGE } from "./errors.js";
+import {
+	E_POLARIS_PROVIDER_REJECTED,
+	E_POLARIS_RESPONSE_TOO_LARGE,
+} from "./errors.js";
 import type { Transport } from "./types.js";
 
 /** Statuses whose response has no body by definition. */
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 
 /**
- * Wrap `base` so every request it sends carries `signal`, and no response body
- * longer than `maxBytes` is read.
+ * Wrap `base` so every request it sends carries `signal`, follows no redirect,
+ * and reads no response body longer than `maxBytes`.
+ *
+ * A redirect is refused, never followed: on another origin, `fetch` would
+ * drop `Authorization` but send every other header (`api-key`,
+ * `x-goog-api-key`...) and, on a 307 or 308, the whole prompt again. The
+ * provider is the configured origin and nothing else.
  *
  * The size is counted on the bytes as they arrive, not taken from
  * `Content-Length` alone: a compressed or chunked body announces nothing true
@@ -17,13 +25,27 @@ export function boundFetch(
 	base: Transport,
 	signal: AbortSignal,
 	maxBytes: number,
+	provider: string,
 ): Transport {
 	return async (input, init) => {
 		const own = init?.signal;
 		const response = await base(input, {
 			...init,
+			redirect: "manual",
 			signal: own ? AbortSignal.any([signal, own]) : signal,
 		});
+
+		// A browser answers a manual redirect with an opaque response, status 0.
+		if (
+			response.type === "opaqueredirect" ||
+			(response.status >= 300 && response.status < 400)
+		) {
+			await response.body?.cancel().catch(() => undefined);
+			throw new E_POLARIS_PROVIDER_REJECTED([
+				provider,
+				`it answered with a redirect (HTTP ${response.status}), which polaris does not follow`,
+			]);
+		}
 
 		const declared = Number(response.headers.get("content-length"));
 		if (Number.isFinite(declared) && declared > maxBytes) {

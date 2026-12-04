@@ -66,6 +66,12 @@ export interface MeterInput {
 export interface MeterOutcome {
 	readonly model: string;
 	readonly usage: Usage;
+	/**
+	 * Whether the provider reported usage that can be priced. Without it the
+	 * call has no cost, and its estimate stays on the budget: a missing count
+	 * is not a free call.
+	 */
+	readonly usageKnown: boolean;
 	readonly responseId?: string;
 	readonly stopReason?: StopReason;
 	readonly response: ChatResponse | EmbedResponse;
@@ -136,12 +142,16 @@ export async function openTicket(
 	return {
 		async finish(outcome) {
 			const answered = priceFor(config.pricing, outcome.model) ?? price;
-			const amount = answered ? costOf(answered, outcome.usage) : undefined;
+			const amount =
+				answered !== undefined && outcome.usageKnown
+					? costOf(answered, outcome.usage)
+					: undefined;
 			const cost =
 				amount !== undefined && config.pricing !== undefined
 					? { amount, currency: config.pricing.currency }
 					: undefined;
-			// Without a price for the model that answered, the estimate stays.
+			// Without a price for the model that answered, or usage to price, the
+			// estimate stays.
 			if (reservation !== undefined && amount !== undefined) {
 				await reservation.settle(amount);
 			}

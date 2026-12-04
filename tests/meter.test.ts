@@ -271,6 +271,91 @@ describe("budget", () => {
 		expect(store.totals.get("s")).toBe("0.0114");
 	});
 
+	it("keeps the estimate of a request whose provider reported no usage, so the scope still fills up", async () => {
+		const store = recording();
+		const chat = vi.fn(async () =>
+			createResponse({
+				id: "r",
+				provider: "test",
+				model: "test-model",
+				content: [{ type: "text", text: "ok" }],
+				stopReason: "end",
+			}),
+		);
+		const polaris = manager(
+			{ chat },
+			{ budget: { limit: { s: "0.035" }, store } },
+		);
+		const first = await polaris.chat(ask(), { scope: "s" });
+		expect(first.usageUnknown).toBe(true);
+		expect(first.cost).toBeUndefined();
+		await polaris.chat(ask(), { scope: "s" });
+		// Each call keeps its whole reservation, not the 0 its missing usage reads as.
+		expect(store.totals.get("s")).toBe(String(Number(store.moves[0]) * 2));
+		await expect(polaris.chat(ask(), { scope: "s" })).rejects.toThrow(
+			errors.E_POLARIS_BUDGET_EXCEEDED,
+		);
+		expect(chat).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		[
+			"a count createResponse marked",
+			() => answer({ inputTokens: -1_000_000 }),
+		],
+		[
+			"a count a driver put on its response by hand",
+			(): ChatResponse => ({
+				...answer(),
+				usage: { ...usage, outputTokens: -1_000_000 },
+			}),
+		],
+		["a fractional count", () => answer({ outputTokens: 0.5 })],
+	])(
+		"does not credit the budget back for a negative or impossible usage: %s",
+		async (_case, reply) => {
+			const store = recording();
+			const polaris = manager(
+				{ chat: async () => reply() },
+				{ budget: { limit: { s: "1" }, store } },
+			);
+			const response = await polaris.chat(ask(), { scope: "s" });
+			expect(response.cost).toBeUndefined();
+			expect(store.moves).toHaveLength(1);
+			expect(Number(store.totals.get("s"))).toBeGreaterThan(0);
+		},
+	);
+
+	it("puts no cost on a tool run with a step of unknown usage, and says so", async () => {
+		const polaris = manager({
+			chat: async () => answer({ outputTokens: -1 }),
+		});
+		const run = await polaris.run({ ...ask(), tools: [] });
+		expect(run.usageUnknown).toBe(true);
+		expect(run.cost).toBeUndefined();
+	});
+
+	it("keeps the estimate of an embedding whose provider reported no usage", async () => {
+		const store = recording();
+		const polaris = manager(
+			{
+				embed: async () => ({
+					provider: "test",
+					model: "embed-model",
+					dimensions: 1,
+					vectors: [new Float32Array([1])],
+					usage: { inputTokens: 0 },
+					usageUnknown: true,
+				}),
+			},
+			{ budget: { limit: { s: "1" }, store } },
+		);
+		const response = await polaris.embed({ inputs: ["x"] }, { scope: "s" });
+		expect(response.cost).toBeUndefined();
+		expect(store.moves).toHaveLength(1);
+		expect(Number(store.totals.get("s"))).toBeGreaterThan(0);
+	});
+
 	it("refuses to keep a budget for a model it has no price for", async () => {
 		const chat = vi.fn(async () => answer());
 		const polaris = manager({ chat }, { budget: { limit: { s: "1" } } });
