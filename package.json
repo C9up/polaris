@@ -1,6 +1,6 @@
 {
   "name": "@c9up/polaris",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Polaris — one API for language models, whatever the provider: streamed replies, tool calls, structured output, embeddings and the cost of every request",
   "license": "MIT",
   "type": "module",
