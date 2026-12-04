@@ -13,13 +13,14 @@ import {
 	isTimeout,
 	MAX_TIMEOUT,
 	PolarisClient,
+	type RunEvent,
 	type RunOptions,
 	type RunRequest,
 	type RunResult,
 	type StreamToOptions,
 } from "./PolarisClient.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
-import type { SseSink, StreamToResult } from "./sse.js";
+import type { SseSink, StreamRunToResult, StreamToResult } from "./sse.js";
 import { type FakeOptions, FakeProvider } from "./testing/FakeProvider.js";
 import type {
 	ChatRequest,
@@ -243,6 +244,23 @@ export class Polaris<KnownProviders extends Record<string, ProviderFactory>> {
 	/** `use().run()`: the default provider. */
 	run(request: RunRequest, options?: RunOptions): Promise<RunResult> {
 		return this.use().run(request, options);
+	}
+
+	/** `use().streamRun()`: the default provider. */
+	streamRun(
+		request: RunRequest,
+		options?: RunOptions,
+	): AsyncGenerator<RunEvent, void, undefined> {
+		return this.use().streamRun(request, options);
+	}
+
+	/** `use().streamRunTo()`: the default provider. */
+	streamRunTo(
+		sink: SseSink,
+		request: RunRequest,
+		options?: RunOptions & StreamToOptions,
+	): Promise<StreamRunToResult> {
+		return this.use().streamRunTo(sink, request, options);
 	}
 
 	/** `use().streamTo()`: the default provider. */

@@ -24,6 +24,7 @@ export {
 	type ClientOptions,
 	type ExtractOptions,
 	PolarisClient,
+	type RunEvent,
 	type RunOptions,
 	type RunRequest,
 	type RunResult,
@@ -49,8 +50,12 @@ export type {
 export {
 	ClientLeft,
 	type DoneEventData,
+	type RunDoneEventData,
+	type SseFailure,
 	type SseSink,
+	type StreamRunToResult,
 	type StreamToResult,
+	type ToolResultEventData,
 } from "./sse.js";
 export type {
 	FakeCall,

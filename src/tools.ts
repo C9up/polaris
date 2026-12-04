@@ -132,31 +132,42 @@ function toContent(value: unknown): string {
 	return JSON.stringify(value);
 }
 
+/** Called with every failed tool call, and the error the model does not see. */
+export type OnToolError = (error: unknown, call: ToolCallPart) => void;
+
+/** Run one call, and answer it. Never rejects. */
+export async function runToolCall(
+	call: ToolCallPart,
+	tools: ReadonlyMap<string, PolarisTool>,
+	signal: AbortSignal,
+	onToolError: OnToolError | undefined,
+): Promise<ToolResultPart> {
+	const tool = tools.get(call.name);
+	const outcome: ToolOutcome = tool
+		? await tool.execute(call, { toolCallId: call.id, signal })
+		: {
+				ok: false,
+				content: `There is no tool named '${call.name}'.`,
+				error: new Error(`unknown tool '${call.name}'`),
+			};
+	if (!outcome.ok) onToolError?.(outcome.error, call);
+	return {
+		type: "tool_result",
+		toolCallId: call.id,
+		content: outcome.content,
+		...(outcome.ok ? {} : { isError: true }),
+	};
+}
+
 /** Run every call of one turn, at once, and answer them in one message. */
-export async function runToolCalls(
+export function runToolCalls(
 	calls: readonly ToolCallPart[],
 	tools: ReadonlyMap<string, PolarisTool>,
 	signal: AbortSignal,
-	onToolError: ((error: unknown, call: ToolCallPart) => void) | undefined,
+	onToolError: OnToolError | undefined,
 ): Promise<ToolResultPart[]> {
 	return Promise.all(
-		calls.map(async (call): Promise<ToolResultPart> => {
-			const tool = tools.get(call.name);
-			const outcome: ToolOutcome = tool
-				? await tool.execute(call, { toolCallId: call.id, signal })
-				: {
-						ok: false,
-						content: `There is no tool named '${call.name}'.`,
-						error: new Error(`unknown tool '${call.name}'`),
-					};
-			if (!outcome.ok) onToolError?.(outcome.error, call);
-			return {
-				type: "tool_result",
-				toolCallId: call.id,
-				content: outcome.content,
-				...(outcome.ok ? {} : { isError: true }),
-			};
-		}),
+		calls.map((call) => runToolCall(call, tools, signal, onToolError)),
 	);
 }
 

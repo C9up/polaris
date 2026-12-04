@@ -10,7 +10,13 @@
  */
 
 import { codeOf } from "./log.js";
-import type { ChatResponse, StreamEvent, Usage } from "./types.js";
+import type { RunEvent, RunResult } from "./PolarisClient.js";
+import type {
+	ChatResponse,
+	StreamEvent,
+	ToolCallPart,
+	Usage,
+} from "./types.js";
 
 /**
  * What polaris needs of an SSE stream: ream's `SseStream` fits as it is, and
@@ -28,6 +34,15 @@ export interface SseSink {
 /** How a streamed reply ended. */
 export type StreamToResult =
 	| { readonly status: "done"; readonly response: ChatResponse }
+	| SseFailure;
+
+/** How a streamed tool run ended. */
+export type StreamRunToResult =
+	| { readonly status: "done"; readonly result: RunResult }
+	| SseFailure;
+
+/** The ways a stream to the browser ends without its last event. */
+export type SseFailure =
 	/** The client went away; the provider request was cancelled. */
 	| { readonly status: "client_left" }
 	/** The call failed; the client was sent an `error` event with its code. */
@@ -43,6 +58,21 @@ export interface DoneEventData {
 	readonly usage: Usage;
 }
 
+/** The `done` event's data at the end of a run: its last reply, with the run's steps and tokens. */
+export interface RunDoneEventData extends DoneEventData {
+	readonly steps: number;
+}
+
+/**
+ * The `tool_result` event's data. The result itself stays on the server: it
+ * is the application's data, read by the model, not meant for the page.
+ */
+export interface ToolResultEventData {
+	readonly id: string;
+	readonly name: string;
+	readonly isError: boolean;
+}
+
 /** Why polaris cancelled the provider request: the client closed the stream. */
 export class ClientLeft extends Error {
 	constructor() {
@@ -52,28 +82,31 @@ export class ClientLeft extends Error {
 }
 
 /**
- * Forward `events` to `sink` as named events (`text`, `reasoning`,
- * `tool_call`, `done`, `error`, after `prefix`), and end the stream when the
- * reply is complete. `leave` is aborted when the client closes the stream.
+ * Forward `events` to `sink` as events named by their type after `prefix`
+ * (`text`, `tool_call`, `done`…, and `error` on a failure), and end the stream
+ * after the last one. `leave` is aborted when the client closes the stream.
+ * `encode` gives an event's data, and the result when it is the last one.
  * Never rejects: every outcome is in the result.
  */
-export async function pipeToSse(
-	events: AsyncIterable<StreamEvent>,
+export async function pipeToSse<E extends { readonly type: string }, R>(
+	events: AsyncIterable<E>,
 	sink: SseSink,
 	leave: AbortController,
 	prefix: string,
-): Promise<StreamToResult> {
+	encode: (event: E) => { readonly data: unknown; readonly last?: R },
+): Promise<R | SseFailure> {
 	try {
 		for await (const event of events) {
 			if (leave.signal.aborted) break;
-			const sent = await sink.send(`${prefix}${event.type}`, dataOf(event));
+			const { data, last } = encode(event);
+			const sent = await sink.send(`${prefix}${event.type}`, data);
 			if (!sent) {
 				leave.abort(new ClientLeft());
 				break;
 			}
-			if (event.type === "done") {
+			if (last !== undefined) {
 				await settle(() => sink.end());
-				return { status: "done", response: event.response };
+				return last;
 			}
 		}
 		// Leaving the loop early cancels the provider request.
@@ -101,28 +134,61 @@ async function settle(step: () => unknown): Promise<void> {
 	}
 }
 
-function dataOf(event: StreamEvent): unknown {
+/** A streamed reply's event, as `streamTo()` sends it. */
+export function encodeStreamEvent(event: StreamEvent): {
+	readonly data: unknown;
+	readonly last?: StreamToResult;
+} {
 	switch (event.type) {
 		case "text":
 		case "reasoning":
-			return { text: event.text };
+			return { data: { text: event.text } };
 		case "tool_call":
+			return { data: toolCallData(event.call) };
+		case "done":
 			return {
+				data: doneData(event.response),
+				last: { status: "done", response: event.response },
+			};
+	}
+}
+
+/** A streamed run's event, as `streamRunTo()` sends it. */
+export function encodeRunEvent(event: RunEvent): {
+	readonly data: unknown;
+	readonly last?: StreamRunToResult;
+} {
+	switch (event.type) {
+		case "text":
+		case "reasoning":
+			return { data: { text: event.text } };
+		case "tool_call":
+			return { data: toolCallData(event.call) };
+		case "tool_result": {
+			const data: ToolResultEventData = {
 				id: event.call.id,
 				name: event.call.name,
-				input: event.call.input,
+				isError: event.result.isError === true,
 			};
+			return { data };
+		}
 		case "done": {
-			const { id, provider, model, text, stopReason, usage } = event.response;
-			const data: DoneEventData = {
-				id,
-				provider,
-				model,
-				text,
-				stopReason,
-				usage,
+			const { result } = event;
+			const data: RunDoneEventData = {
+				...doneData(result.response),
+				usage: result.usage,
+				steps: result.steps,
 			};
-			return data;
+			return { data, last: { status: "done", result } };
 		}
 	}
+}
+
+function toolCallData(call: ToolCallPart): unknown {
+	return { id: call.id, name: call.name, input: call.input };
+}
+
+function doneData(response: ChatResponse): DoneEventData {
+	const { id, provider, model, text, stopReason, usage } = response;
+	return { id, provider, model, text, stopReason, usage };
 }

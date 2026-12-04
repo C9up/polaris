@@ -15,11 +15,19 @@ import { addUsage, NO_USAGE } from "./response.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
 import {
 	ClientLeft,
+	encodeRunEvent,
+	encodeStreamEvent,
 	pipeToSse,
 	type SseSink,
+	type StreamRunToResult,
 	type StreamToResult,
 } from "./sse.js";
-import { type PolarisTool, runToolCalls, tooManySteps } from "./tools.js";
+import {
+	type PolarisTool,
+	runToolCall,
+	runToolCalls,
+	tooManySteps,
+} from "./tools.js";
 import { boundFetch, untilAborted } from "./transport.js";
 import type {
 	ChatRequest,
@@ -32,6 +40,7 @@ import type {
 	PolarisDriver,
 	StreamEvent,
 	ToolCallPart,
+	ToolResultPart,
 	Transport,
 	Usage,
 } from "./types.js";
@@ -84,6 +93,20 @@ export interface RunResult {
 	/** What every request of the run cost, added up, when each one is priced. */
 	readonly cost?: Cost;
 }
+
+/**
+ * What a streamed run yields: the events of every step as `stream()` gives
+ * them, but its `done`; one `tool_result` per tool call answered, as soon as
+ * it is; then one `done` holding what `run()` returns.
+ */
+export type RunEvent =
+	| Exclude<StreamEvent, { readonly type: "done" }>
+	| {
+			readonly type: "tool_result";
+			readonly call: ToolCallPart;
+			readonly result: ToolResultPart;
+	  }
+	| { readonly type: "done"; readonly result: RunResult };
 
 const DEFAULT_MAX_STEPS = 8;
 
@@ -269,57 +292,93 @@ export class PolarisClient {
 	 * returned as it is: its tool calls may be incomplete.
 	 */
 	async run(request: RunRequest, options: RunOptions = {}): Promise<RunResult> {
-		const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
-		if (!isCount(maxSteps)) {
-			throw new E_POLARIS_INVALID_REQUEST([
-				"`maxSteps` must be a positive integer",
-			]);
-		}
+		const maxSteps = stepsOf(options);
 		const tools = new Map(request.tools.map((tool) => [tool.name, tool]));
-		const definitions = request.tools.map((tool) => tool.definition);
 		const signal = options.signal ?? new AbortController().signal;
-		const messages: Message[] = [...request.messages];
-		let usage: Usage = NO_USAGE;
-		let cost: Cost | undefined;
-		let priced = true;
+		const tally = new RunTally(request);
 
 		for (let step = 1; step <= maxSteps; step++) {
-			// A copy per request: the history grows after it is sent, and what a
-			// request carried must stay what it was (a log, a driver keeping it).
-			const response = await this.chat(
-				{ ...request, messages: [...messages], tools: definitions },
-				options,
+			const response = await this.chat(tally.nextRequest(), options);
+			const calls = tally.add(response);
+			if (calls === "pause") continue;
+			if (calls.length === 0) return tally.result(response, step);
+			tally.answer(
+				await runToolCalls(calls, tools, signal, options.onToolError),
 			);
-			usage = addUsage(usage, response.usage);
-			cost = addCost(cost, response.cost);
-			priced = priced && response.cost !== undefined;
-			messages.push(response.message);
-
-			// A paused turn goes back as it is, and the provider carries on.
-			if (response.stopReason === "pause") continue;
-			if (
-				response.stopReason !== "tool_use" ||
-				response.toolCalls.length === 0
-			) {
-				return {
-					response,
-					messages,
-					steps: step,
-					usage,
-					...(priced && cost !== undefined ? { cost } : {}),
-				};
-			}
-			messages.push({
-				role: "user",
-				content: await runToolCalls(
-					response.toolCalls,
-					tools,
-					signal,
-					options.onToolError,
-				),
-			});
 		}
 		throw tooManySteps(maxSteps);
+	}
+
+	/**
+	 * `run()`, streamed: each step's reply is read as it is written, and each
+	 * tool result is announced as soon as it is known. The last event is a
+	 * `done` holding what `run()` returns. Leaving the loop early cancels the
+	 * provider request in flight and aborts the signal handed to the tools
+	 * still running.
+	 */
+	async *streamRun(
+		request: RunRequest,
+		options: RunOptions = {},
+	): AsyncGenerator<RunEvent, void, undefined> {
+		const maxSteps = stepsOf(options);
+		const tools = new Map(request.tools.map((tool) => [tool.name, tool]));
+		const stop = new AbortController();
+		const signal = options.signal
+			? AbortSignal.any([options.signal, stop.signal])
+			: stop.signal;
+		const stepOptions: RunOptions = { ...options, signal };
+		const tally = new RunTally(request);
+
+		try {
+			for (let step = 1; step <= maxSteps; step++) {
+				let response: ChatResponse | undefined;
+				for await (const event of this.stream(
+					tally.nextRequest(),
+					stepOptions,
+				)) {
+					if (event.type === "done") response = event.response;
+					else yield event;
+				}
+				// `stream()` ends with its `done` or throws.
+				if (response === undefined) {
+					throw new E_POLARIS_STREAM_INCOMPLETE([this.#driver.provider]);
+				}
+				const calls = tally.add(response);
+				if (calls === "pause") continue;
+				if (calls.length === 0) {
+					yield { type: "done", result: tally.result(response, step) };
+					return;
+				}
+
+				// Each result is announced as soon as its tool is done; they go
+				// back to the model in the order of the calls.
+				const results: ToolResultPart[] = [];
+				const running = new Map(
+					calls.map((call, index) => [
+						index,
+						runToolCall(call, tools, signal, options.onToolError).then(
+							(result) => ({ index, result }),
+						),
+					]),
+				);
+				while (running.size > 0) {
+					const { index, result } = await untilAborted(
+						Promise.race(running.values()),
+						signal,
+					);
+					running.delete(index);
+					results[index] = result;
+					// `index` comes from `calls`, so the call is there.
+					const call = calls[index] as ToolCallPart;
+					yield { type: "tool_result", call, result };
+				}
+				tally.answer(results);
+			}
+			throw tooManySteps(maxSteps);
+		} finally {
+			// A consumer that left early, a failure: no tool keeps running for nobody.
+			stop.abort();
+		}
 	}
 
 	/**
@@ -381,6 +440,37 @@ export class PolarisClient {
 			sink,
 			leave,
 			options.prefix ?? "",
+			encodeStreamEvent,
+		);
+	}
+
+	/**
+	 * `streamRun()` to the browser over an SSE stream, as `streamTo()` does
+	 * for one reply. The events are `text`, `reasoning`, `tool_call`,
+	 * `tool_result` (the call's id and name, and whether it failed: the result
+	 * itself stays on the server), then `done` with the run's steps and
+	 * tokens. When the client leaves, the provider request in flight is
+	 * cancelled and the running tools' signal aborted. A failure sends an
+	 * `error` event carrying only its polaris code. It never rejects.
+	 */
+	async streamRunTo(
+		sink: SseSink,
+		request: RunRequest,
+		options: RunOptions & StreamToOptions = {},
+	): Promise<StreamRunToResult> {
+		const leave = new AbortController();
+		sink.onClose(() => {
+			if (!leave.signal.aborted) leave.abort(new ClientLeft());
+		});
+		const signal = options.signal
+			? AbortSignal.any([options.signal, leave.signal])
+			: leave.signal;
+		return pipeToSse(
+			this.streamRun(request, { ...options, signal }),
+			sink,
+			leave,
+			options.prefix ?? "",
+			encodeRunEvent,
 		);
 	}
 
@@ -574,6 +664,77 @@ export class PolarisClient {
 		if (prepared.deadline.aborted)
 			return new E_POLARIS_TIMEOUT([prepared.timeout]);
 		return scrub(error, this.#driver.provider, [prepared.call.apiKey]);
+	}
+}
+
+/** The step bound of a run, checked. */
+function stepsOf(options: RunOptions): number {
+	const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+	if (!isCount(maxSteps)) {
+		throw new E_POLARIS_INVALID_REQUEST([
+			"`maxSteps` must be a positive integer",
+		]);
+	}
+	return maxSteps;
+}
+
+/** What a run has said and spent so far. */
+class RunTally {
+	readonly #request: RunRequest;
+	readonly #definitions: ChatRequest["tools"];
+	readonly #messages: Message[];
+	#usage: Usage = NO_USAGE;
+	#cost: Cost | undefined;
+	#priced = true;
+
+	constructor(request: RunRequest) {
+		this.#request = request;
+		this.#definitions = request.tools.map((tool) => tool.definition);
+		this.#messages = [...request.messages];
+	}
+
+	/**
+	 * The next step's request. A copy of the history: it grows after it is
+	 * sent, and what a request carried must stay what it was (a log, a driver
+	 * keeping it).
+	 */
+	nextRequest(): ChatRequest {
+		return {
+			...this.#request,
+			messages: [...this.#messages],
+			tools: this.#definitions,
+		};
+	}
+
+	/**
+	 * Count a reply in, and say what comes next: `pause` when the provider
+	 * paused its turn (it goes back as it is), the tool calls to answer, or
+	 * none when the run is over. A reply cut at the output limit or refused
+	 * ends the run: its calls may be incomplete.
+	 */
+	add(response: ChatResponse): readonly ToolCallPart[] | "pause" {
+		this.#usage = addUsage(this.#usage, response.usage);
+		this.#cost = addCost(this.#cost, response.cost);
+		this.#priced = this.#priced && response.cost !== undefined;
+		this.#messages.push(response.message);
+		if (response.stopReason === "pause") return "pause";
+		return response.stopReason === "tool_use" ? response.toolCalls : [];
+	}
+
+	/** Put the tools' answers in the history, in one message. */
+	answer(results: readonly ToolResultPart[]): void {
+		this.#messages.push({ role: "user", content: [...results] });
+	}
+
+	result(response: ChatResponse, steps: number): RunResult {
+		const cost = this.#cost;
+		return {
+			response,
+			messages: this.#messages,
+			steps,
+			usage: this.#usage,
+			...(this.#priced && cost !== undefined ? { cost } : {}),
+		};
 	}
 }
 

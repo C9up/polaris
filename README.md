@@ -187,6 +187,43 @@ Schema v1, as rune's schemas do. polaris itself depends on no validation
 library. A returned string goes to the model as it is; anything else is sent as
 JSON.
 
+### Stream a tool run
+
+`streamRun()` is `run()` read as it is written: the events of each step as
+`stream()` gives them, a `tool_result` for each call as soon as its tool is
+done, then one `done` holding what `run()` returns.
+
+```ts
+for await (const event of polaris.streamRun({ messages, tools: [cantonRule] })) {
+  if (event.type === 'text') write(event.text)
+  if (event.type === 'tool_call') showLookup(event.call.name)
+  if (event.type === 'tool_result') hideLookup(event.call.id, event.result.isError)
+  if (event.type === 'done') save(event.result.messages, event.result.cost)
+}
+```
+
+Every rule of `run()` holds, and each step is a request of its own for the
+budget and the exchange log; the run's cost is their sum. Leaving the loop
+cancels the provider request in flight and aborts the signal handed to the
+tools still running; so does the call's `signal`, and the run then stops
+waiting for a tool that ignores it.
+
+`streamRunTo()` sends it to the browser as `streamTo()` does for one reply.
+`tool_result` carries `{ id, name, isError }`: the result itself is your
+application's data, read by the model, and stays on the server. `done` adds
+the run's `steps`, and its `usage` counts every step. When the browser leaves,
+the run stops, tools included.
+
+```ts
+router.post('/chat', async ({ response }) => {
+  const sse = await response.sse()
+  void polaris.use('claude').streamRunTo(sse, { messages, tools: [cantonRule] }).then((outcome) => {
+    if (outcome.status === 'done') return conversations.save(outcome.result.messages)
+    if (outcome.status === 'failed') logger.error(outcome.error)
+  })
+})
+```
+
 ## Structured output
 
 `extract()` asks for one JSON value that matches a schema, and returns it typed
@@ -358,8 +395,8 @@ reply.usage // { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
 
 The three input counts never overlap: `inputTokens` are the tokens billed at
 the full input price, neither read from nor written to a cache. Cache prices
-default to the input price. `run()` and `extract()` add up the cost of their
-requests.
+default to the input price. `run()`, `streamRun()` and `extract()` add up the
+cost of their requests.
 
 ### Budgets
 
@@ -531,7 +568,7 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_BUDGET_EXCEEDED` | A request would pass its `maxCost` or its scope's budget. Nothing was sent. HTTP status 429. |
 | `E_POLARIS_UNKNOWN_PRICE` | A budget applies, but `pricing` has no price for the model. Nothing was sent. |
 | `E_POLARIS_INVALID_OUTPUT` | `extract()` got no answer matching the schema, after its retries; or the answer was refused or cut. |
-| `E_POLARIS_TOO_MANY_STEPS` | `run()` reached `maxSteps` with the model still calling tools. |
+| `E_POLARIS_TOO_MANY_STEPS` | `run()` or `streamRun()` reached `maxSteps` with the model still calling tools. |
 | `E_POLARIS_INVALID_RESPONSE` | A driver broke the contract (wrong number of vectors…). |
 | `E_POLARIS_AUTHENTICATION` | The provider refused the key (401, 403). HTTP status 502. |
 | `E_POLARIS_RATE_LIMITED` | The provider is rate limiting, after the retries. HTTP status 503. |
