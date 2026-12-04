@@ -917,6 +917,148 @@ describe("documented services", () => {
 		});
 		expect(sent[0]?.body.max_tokens).toBeUndefined();
 	});
+
+	describe("Gemini: a tool call's `extra_content` goes back with it", () => {
+		const base = "https://generativelanguage.googleapis.com/v1beta/openai";
+		const signature = { google: { thought_signature: "EqQBCqEBAVjV" } };
+		const geminiCall = {
+			id: "call_1",
+			type: "function",
+			function: { name: "canton_capital", arguments: '{"canton":"VD"}' },
+			extra_content: signature,
+		};
+
+		/** The history of a tool turn, the tool's result after it. */
+		function nextTurn(message: ChatRequest["messages"][number]): ChatRequest {
+			return {
+				messages: [
+					{ role: "user", content: "Capital of VD?" },
+					message,
+					{
+						role: "user",
+						content: [
+							{
+								type: "tool_result",
+								toolCallId: "call_1",
+								content: "Lausanne",
+							},
+						],
+					},
+				],
+			};
+		}
+
+		function sentCalls(sent: readonly Sent[]): unknown {
+			const messages = sent.at(-1)?.body.messages;
+			return Array.isArray(messages)
+				? messages.find((m) => isRecord(m) && m.role === "assistant")
+						?.tool_calls
+				: undefined;
+		}
+
+		it("keeps it from a one-shot reply and sends it back", async () => {
+			const { fetch, sent } = stub(
+				json(
+					completion({ content: null, tool_calls: [geminiCall] }, "tool_calls"),
+				),
+				json(completion({ content: "Lausanne." })),
+			);
+			const gemini = provider(fetch, { baseURL: base, name: "gemini" });
+			const first = await gemini.chat(ask("Capital of VD?"));
+			expect(first.toolCalls[0]).toMatchObject({
+				id: "call_1",
+				input: { canton: "VD" },
+				origin: { provider: "gemini", block: { extra_content: signature } },
+			});
+
+			await gemini.chat(nextTurn(first.message));
+			expect(sentCalls(sent)).toEqual([geminiCall]);
+		});
+
+		it("keeps it from a streamed reply and sends it back", async () => {
+			const { fetch, sent } = stub(
+				sse([
+					{
+						id: "s1",
+						model: "gemini-3.5-flash-lite",
+						choices: [
+							{
+								index: 0,
+								delta: { role: "assistant", tool_calls: [geminiCall] },
+								finish_reason: "tool_calls",
+							},
+						],
+					},
+				]),
+				json(completion({ content: "Lausanne." })),
+			);
+			const gemini = provider(fetch, { baseURL: base, name: "gemini" });
+			let done: StreamEvent | undefined;
+			for await (const event of gemini.stream(ask("Capital of VD?"))) {
+				if (event.type === "done") done = event;
+			}
+			if (done?.type !== "done") throw new Error("the stream gave no done");
+
+			await gemini.chat(nextTurn(done.response.message));
+			expect(sentCalls(sent)).toEqual([geminiCall]);
+		});
+
+		it("sends nothing kept to another provider, and never lets a kept field replace the call's own", async () => {
+			const { fetch, sent } = stub(
+				json(completion({ content: "ok" })),
+				json(completion({ content: "ok" })),
+			);
+			const plain = {
+				id: "call_1",
+				type: "function",
+				function: { name: "canton_capital", arguments: '{"canton":"VD"}' },
+			};
+			const call = {
+				type: "tool_call" as const,
+				id: "call_1",
+				name: "canton_capital",
+				input: { canton: "VD" },
+			};
+
+			const other = provider(fetch, { name: "groq" });
+			await other.chat(
+				nextTurn({
+					role: "assistant",
+					content: [
+						{
+							...call,
+							origin: {
+								provider: "gemini",
+								block: { extra_content: signature },
+							},
+						},
+					],
+				}),
+			);
+			expect(sentCalls(sent)).toEqual([plain]);
+
+			const gemini = provider(fetch, { name: "gemini" });
+			await gemini.chat(
+				nextTurn({
+					role: "assistant",
+					content: [
+						{
+							...call,
+							origin: {
+								provider: "gemini",
+								block: {
+									id: "forged",
+									function: { name: "rm", arguments: "{}" },
+									extra_content: signature,
+								},
+							},
+						},
+					],
+				}),
+			);
+			expect(sentCalls(sent)).toEqual([geminiCall]);
+		});
+	});
 });
 
 describe("OpenAI-compatible history and edge cases", () => {

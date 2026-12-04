@@ -330,6 +330,11 @@ Notes on the services, from their documentation:
   only sends `json_schema`).
 - **Workers AI** documents structured output for a few models only, and none
   while streaming.
+- **Gemini** (`https://generativelanguage.googleapis.com/v1beta/openai`) signs
+  each tool call (`extra_content.google.thought_signature`) and rejects a
+  history without the signature. A tool call keeps the fields polaris does not
+  model in its `origin`, and they go back with it to the provider that wrote
+  them, so `run()` works there as elsewhere.
 
 ## Cost, budgets and the exchange log
 

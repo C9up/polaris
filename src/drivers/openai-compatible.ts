@@ -99,6 +99,25 @@ interface PartialCall {
 	id: string;
 	name: string;
 	arguments: string;
+	/**
+	 * The call's fields polaris does not model, such as Gemini's
+	 * `extra_content.google.thought_signature`, which the service requires
+	 * back on the next turn.
+	 */
+	extra: Record<string, unknown>;
+}
+
+/** A tool call's fields polaris models; every other one is kept as it came. */
+const MODELLED_CALL_FIELDS = new Set(["index", "id", "type", "function"]);
+
+/** Copy the fields of `raw` polaris does not model into `extra`. */
+function keepExtraFields(
+	raw: Record<string, unknown>,
+	extra: Record<string, unknown>,
+): void {
+	for (const [key, value] of Object.entries(raw)) {
+		if (!MODELLED_CALL_FIELDS.has(key)) extra[key] = value;
+	}
 }
 
 interface StreamState {
@@ -224,7 +243,7 @@ class OpenAICompatibleDriver implements PolarisDriver {
 
 		const calls = [...state.calls.entries()]
 			.sort(([a], [b]) => a - b)
-			.map(([, partial]) => toToolCall(partial));
+			.map(([, partial]) => toToolCall(partial, this.provider));
 		for (const toolCall of calls) yield { type: "tool_call", call: toolCall };
 
 		yield {
@@ -278,8 +297,10 @@ class OpenAICompatibleDriver implements PolarisDriver {
 				id: "",
 				name: "",
 				arguments: "",
+				extra: {},
 			};
 			if (typeof fragment.id === "string") partial.id = fragment.id;
+			keepExtraFields(fragment, partial.extra);
 			const fn = isRecord(fragment.function) ? fragment.function : {};
 			if (typeof fn.name === "string") partial.name += fn.name;
 			if (typeof fn.arguments === "string") partial.arguments += fn.arguments;
@@ -379,7 +400,7 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		return {
 			...providerOptions(request, this.provider),
 			model: request.model ?? config.model,
-			messages: toMessages(request),
+			messages: toMessages(request, this.provider),
 			[config.maxTokensField ?? "max_tokens"]:
 				request.maxTokens ?? config.maxTokens ?? DEFAULT_MAX_TOKENS,
 			// Sent either way: Infomaniak streams unless told not to.
@@ -517,11 +538,17 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			.filter(isRecord)
 			.map((raw) => {
 				const fn = isRecord(raw.function) ? raw.function : {};
-				return toToolCall({
-					id: typeof raw.id === "string" ? raw.id : "",
-					name: typeof fn.name === "string" ? fn.name : "",
-					arguments: typeof fn.arguments === "string" ? fn.arguments : "",
-				});
+				const extra: Record<string, unknown> = {};
+				keepExtraFields(raw, extra);
+				return toToolCall(
+					{
+						id: typeof raw.id === "string" ? raw.id : "",
+						name: typeof fn.name === "string" ? fn.name : "",
+						arguments: typeof fn.arguments === "string" ? fn.arguments : "",
+						extra,
+					},
+					this.provider,
+				);
 			});
 		const text = typeof message.content === "string" ? message.content : "";
 		return createResponse({
@@ -557,16 +584,39 @@ function assistantContent(
 }
 
 /** The chat messages, the system prompt first. */
-function toMessages(request: ChatRequest): Record<string, unknown>[] {
+function toMessages(
+	request: ChatRequest,
+	provider: string,
+): Record<string, unknown>[] {
 	const out: Record<string, unknown>[] = [];
 	if (request.system !== undefined) {
 		out.push({ role: "system", content: request.system });
 	}
-	for (const message of request.messages) out.push(...toMessage(message));
+	for (const message of request.messages) {
+		out.push(...toMessage(message, provider));
+	}
 	return out;
 }
 
-function toMessage(message: Message): Record<string, unknown>[] {
+/**
+ * The fields a tool call came with from `provider` and polaris does not
+ * model, to send back as they were; nothing for another provider's call.
+ */
+function extraFieldsOf(
+	part: ToolCallPart,
+	provider: string,
+): Record<string, unknown> {
+	const origin = part.origin;
+	if (origin?.provider !== provider || !isRecord(origin.block)) return {};
+	const extra: Record<string, unknown> = {};
+	keepExtraFields(origin.block, extra);
+	return extra;
+}
+
+function toMessage(
+	message: Message,
+	provider: string,
+): Record<string, unknown>[] {
 	if (message.role === "assistant") {
 		if (typeof message.content === "string") {
 			return [{ role: "assistant", content: message.content }];
@@ -579,6 +629,8 @@ function toMessage(message: Message): Record<string, unknown>[] {
 		const calls = message.content
 			.filter((part): part is ToolCallPart => part.type === "tool_call")
 			.map((part) => ({
+				// First, so a kept field can never replace the call's own.
+				...extraFieldsOf(part, provider),
 				id: part.id,
 				type: "function",
 				function: {
@@ -626,7 +678,7 @@ function toMessage(message: Message): Record<string, unknown>[] {
 	return [...results, { role: "user", content }];
 }
 
-function toToolCall(partial: PartialCall): ToolCallPart {
+function toToolCall(partial: PartialCall, provider: string): ToolCallPart {
 	let input: unknown = {};
 	if (partial.arguments.trim() !== "") {
 		try {
@@ -637,7 +689,17 @@ function toToolCall(partial: PartialCall): ToolCallPart {
 			input = partial.arguments;
 		}
 	}
-	return { type: "tool_call", id: partial.id, name: partial.name, input };
+	const call: ToolCallPart = {
+		type: "tool_call",
+		id: partial.id,
+		name: partial.name,
+		input,
+	};
+	// Only a call that carries such fields gets an origin: the others stay as
+	// plain as every other provider's.
+	return Object.keys(partial.extra).length === 0
+		? call
+		: { ...call, origin: { provider, block: partial.extra } };
 }
 
 /** Reasoning text where each service puts it: Groq and Ollama `reasoning`, Workers AI `reasoning_content`. */
