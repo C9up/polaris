@@ -84,18 +84,24 @@ export function costOf(price: ModelPrice, usage: Usage): string {
 /**
  * The most a chat request can cost: its input estimated from its length (few
  * characters per token, so the estimate errs high), and its output at the
- * full `maxTokens`.
+ * full `maxTokens`. A request that asks for caching may write its whole input
+ * to the cache, so its input is counted at the cache write price when that
+ * one is higher.
  */
 export function estimateChat(
 	price: ModelPrice,
 	request: ChatRequest,
 	maxTokens: number,
 ): string {
+	const tokens = estimateTokens(request);
+	const written =
+		request.cache === true &&
+		decimal(price.cacheWrite ?? price.input).gt(price.input);
 	return costOf(price, {
-		inputTokens: estimateTokens(request),
+		inputTokens: written ? 0 : tokens,
 		outputTokens: maxTokens,
 		cacheReadTokens: 0,
-		cacheWriteTokens: 0,
+		cacheWriteTokens: written ? tokens : 0,
 	});
 }
 

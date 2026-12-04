@@ -371,6 +371,69 @@ describe("Anthropic request", () => {
 		expect(sent[0]?.body.x).toBeUndefined();
 	});
 
+	it("asks Claude to cache the request with the neutral option, and lets providerOptions refine it", async () => {
+		const { fetch, sent } = stub(
+			json(message([])),
+			json(message([])),
+			json(message([])),
+		);
+		const c = claude(fetch);
+		await c.chat(ask());
+		await c.chat({ ...ask(), cache: true });
+		await c.chat({
+			...ask(),
+			cache: true,
+			providerOptions: {
+				anthropic: { cache_control: { type: "ephemeral", ttl: "1h" } },
+			},
+		});
+		expect(sent[0]?.body.cache_control).toBeUndefined();
+		expect(sent[1]?.body.cache_control).toEqual({ type: "ephemeral" });
+		expect(sent[2]?.body.cache_control).toEqual({
+			type: "ephemeral",
+			ttl: "1h",
+		});
+	});
+
+	it("prices cache reads and writes at their own rates", async () => {
+		const { fetch } = stub(
+			json({
+				...message([{ type: "text", text: "ok", citations: null }]),
+				usage: {
+					input_tokens: 100,
+					output_tokens: 10,
+					cache_read_input_tokens: 4_000,
+					cache_creation_input_tokens: 1_000,
+				},
+			}),
+		);
+		const response = await new Polaris({
+			providers: { claude: providers.anthropic({ model: MODEL, apiKey: KEY }) },
+			pricing: {
+				currency: "USD",
+				models: {
+					[MODEL]: {
+						input: "4",
+						output: "20",
+						cacheRead: "0.4",
+						cacheWrite: "5",
+					},
+				},
+			},
+			fetch,
+		})
+			.use("claude")
+			.chat({ ...ask(), cache: true });
+		expect(response.usage).toEqual({
+			inputTokens: 100,
+			outputTokens: 10,
+			cacheReadTokens: 4_000,
+			cacheWriteTokens: 1_000,
+		});
+		// 100 * 4 + 10 * 20 + 4000 * 0.4 + 1000 * 5 = 7200, per million.
+		expect(response.cost).toEqual({ amount: "0.0072", currency: "USD" });
+	});
+
 	it("refuses provider options that are not an object, and a tool schema that is not an object", async () => {
 		const { fetch, sent } = stub();
 		const c = claude(fetch);

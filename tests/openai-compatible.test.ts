@@ -246,6 +246,14 @@ describe("OpenAI-compatible request", () => {
 		expect(sent[0]?.body.x).toBeUndefined();
 	});
 
+	it("accepts the caching option and sends nothing for it: these services cache on their own", async () => {
+		const { fetch, sent } = stub(json(completion({ content: "ok" })));
+		const response = await provider(fetch).chat({ ...ask(), cache: true });
+		expect(response.text).toBe("ok");
+		expect(Object.keys(sent[0]?.body ?? {})).not.toContain("cache_control");
+		expect(JSON.stringify(sent[0]?.body)).not.toMatch(/cache/);
+	});
+
 	it("refuses what the declared model cannot do before sending", async () => {
 		const { fetch, sent } = stub();
 		const c = provider(fetch, {

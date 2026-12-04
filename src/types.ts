@@ -139,6 +139,15 @@ export interface ChatRequest {
 	readonly stopSequences?: readonly string[];
 	readonly effort?: Effort;
 	/**
+	 * Ask the provider to cache the request's prefix (tools, system prompt,
+	 * messages), so the next request that starts the same way reads it at the
+	 * cache price instead of the full input price. Claude caches only when
+	 * asked, for 5 minutes from the last read; the OpenAI-compatible services
+	 * cache on their own, or not at all, and ignore the option. Check
+	 * `usage.cacheReadTokens` to see it work.
+	 */
+	readonly cache?: boolean;
+	/**
 	 * Provider-specific fields, passed through by the driver that knows them
 	 * and ignored by the others.
 	 */

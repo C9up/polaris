@@ -251,6 +251,11 @@ class AnthropicDriver implements PolarisDriver {
 		const tools = request.tools ?? [];
 
 		return {
+			// Before the raw fields, so `providerOptions.anthropic` can refine it
+			// (a 1-hour `ttl`).
+			...(request.cache === true
+				? { cache_control: { type: "ephemeral" as const } }
+				: {}),
 			...extra,
 			model: request.model ?? config.model,
 			max_tokens:

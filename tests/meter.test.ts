@@ -338,6 +338,32 @@ describe("estimates", () => {
 		).rejects.toThrow(errors.E_POLARIS_BUDGET_EXCEEDED);
 	});
 
+	it("counts a cached request's input at the cache write price when it is higher", async () => {
+		// 300 characters are 100 input tokens; one output token costs 0.000015.
+		const request = { ...ask("x".repeat(300)), maxTokens: 1 };
+		const at = (cacheWrite: string) =>
+			manager(
+				{},
+				{
+					pricing: {
+						currency: "CHF",
+						models: { "test-model": { input: "3", output: "15", cacheWrite } },
+					},
+				},
+			);
+		// At the input price, 0.000315; written to the cache at 6, 0.000615.
+		await expect(
+			at("6").chat(request, { maxCost: "0.0004" }),
+		).resolves.toBeDefined();
+		await expect(
+			at("6").chat({ ...request, cache: true }, { maxCost: "0.0004" }),
+		).rejects.toThrow(errors.E_POLARIS_BUDGET_EXCEEDED);
+		// A cache write cheaper than the input price does not lower the estimate.
+		await expect(
+			at("1").chat({ ...request, cache: true }, { maxCost: "0.0002" }),
+		).rejects.toThrow(errors.E_POLARIS_BUDGET_EXCEEDED);
+	});
+
 	it("keeps an embedding request to its scope's budget", async () => {
 		const embed = vi.fn(async () => ({
 			provider: "test",
