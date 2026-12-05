@@ -489,6 +489,97 @@ The worker speaks one JSON object per line, both ways (protocol 1,
 - A manifest that asks for another protocol is refused with `failed`: write
   it again with the polaris that runs it.
 
+## Skills
+
+A skill is a set of instructions the model loads when a task calls for it,
+with the files those instructions refer to and, if it needs them, its own
+tools. Only each skill's name and description sit in the system prompt; the
+rest costs tokens once the model asks for it.
+
+A skill is a folder whose `SKILL.md` starts with a frontmatter:
+
+```
+resources/skills/payroll/
+  SKILL.md              name, description, then the instructions
+  reference/avs.md      a file the model may read
+  scripts/compute.sh    text the model may read: never run
+  tools/rates.ts        a tool module: exports tools
+```
+
+```md
+---
+name: payroll
+description: Compute a Swiss payslip. Use it for any salary question.
+---
+# Payroll
+
+1. Ask for the canton.
+2. Read reference/avs.md, then call social_rate.
+```
+
+```ts
+import { readSkill, readSkills, useSkills } from '@c9up/polaris/skills'
+
+const skills = useSkills(await readSkills('resources/skills'))
+
+await polaris.run({
+  system: `${prompt}\n\n${skills.system}`,
+  messages,
+  tools: [...tools, ...skills.tools],
+  inactiveTools: skills.inactiveTools,
+})
+```
+
+`useSkills()` gives the run two tools. `load_skill` returns a skill's
+instructions and the list of its files, and lets its tools in from the next
+request. `read_skill_file` returns one of its files. A skill's tool called
+before the skill is loaded is answered with an error the model reads.
+
+What runs, and what does not:
+
+- The modules of `tools/` (`.js`, `.mjs`, `.ts`, `.mts`) are imported in the
+  application's process and run like its own code. Each exports a tool, a
+  list, or a function (sync or async) that returns one, as `default` or
+  `tools`. A file whose name starts with `_` or `.`, a `.d.ts` and a test are
+  not tool modules: put shared code in `tools/_shared.ts`.
+  `readSkill(dir, { importTools: false })` imports none of them, for a skill
+  you did not write.
+- Nothing else in the folder runs. A script is text the model can read, and
+  `allowed-tools` in the frontmatter is ignored.
+- An MCP server is attached by the application, never by a `SKILL.md`:
+  `readSkill(dir, { tools: github.tools })`.
+- `read_skill_file` reads within the skill's folder only: no `..`, no
+  absolute path, no symbolic link leading out. It reads UTF-8 text up to
+  256 KiB, and lists at most 500 files, 8 folders deep, without hidden files
+  and `node_modules`.
+
+A skill can be declared in code as well, with its files as strings:
+
+```ts
+import { defineSkill } from '@c9up/polaris/skills'
+
+const vat = defineSkill({
+  name: 'vat',
+  description: 'Swiss VAT rates: compute a price with VAT.',
+  instructions: 'The standard rate is 8.1%. Read rates.md for the others.',
+  files: { 'rates.md': '...' },
+  tools: [vatRate],
+})
+```
+
+- A name is 1 to 64 lower-case letters, digits and single hyphens; a
+  description at most 1024 characters; instructions at most 256 KiB. A
+  `SKILL.md` that breaks a rule raises `E_POLARIS_INVALID_SKILL`, which names
+  the folder; `defineSkill()` raises `E_POLARIS_INVALID_REQUEST`.
+- `readSkills(dir)` reads each sub-folder that holds a `SKILL.md`, and refuses
+  two skills under one name.
+- `useSkills()` takes 1 to 64 skills, and refuses one tool name in two skills,
+  or a skill tool named `load_skill` or `read_skill_file`.
+- `useSkills(skills, { sendTools: 'from-start' })` sends the skills' tools from
+  the first request, callable once their skill is loaded: the tools sent never
+  change, so the cached prompt prefix holds (see
+  [Tools added during a run](#tools-added-during-a-run)).
+
 ## Structured output
 
 `extract()` asks for one JSON value that matches a schema, and returns it typed
@@ -891,6 +982,7 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_PROVIDER_REJECTED` | The provider rejected the request itself (400, 404…). HTTP status 502. |
 | `E_POLARIS_PROVIDER_UNREACHABLE` | The provider could not be reached. HTTP status 502. |
 | `E_POLARIS_PROVIDER_FAILED` | A provider error mentioned the call's key; the key is removed. |
+| `E_POLARIS_INVALID_SKILL` | A skill folder has no `SKILL.md`, a frontmatter without `name` or `description`, a value out of bounds, or a tool module that exports no tools. |
 | `E_POLARIS_MCP` | An MCP server could not be started or reached, refused a request, broke the protocol or ran past `timeout`. HTTP status 502. |
 | `E_POLARIS_FAKE_NO_REPLY` | The test fake was asked for a reply it was not given. |
 | `E_POLARIS_ASSERTION_FAILED` | An assertion of the test fake does not hold. |

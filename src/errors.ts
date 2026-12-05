@@ -180,3 +180,13 @@ export const E_POLARIS_MCP = createError<[string, string]>(
 	"E_POLARIS_MCP",
 	502,
 );
+
+/**
+ * A skill folder cannot be read: no `SKILL.md`, a frontmatter that misses
+ * `name` or `description` or breaks their limits, a file over its size, a
+ * tool module that exports no tools.
+ */
+export const E_POLARIS_INVALID_SKILL = createError<[string, string]>(
+	"[polaris] the skill at '%s' cannot be used: %s",
+	"E_POLARIS_INVALID_SKILL",
+);

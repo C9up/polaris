@@ -47,7 +47,8 @@
 			"!**/tsconfig*.json",
 			"!**/package.json",
 			"!**/vitest.config.ts",
-			"!**/scripts/**"
+			"!**/scripts/**",
+			"!**/SKILL.md"
 		]
 	}
 }
