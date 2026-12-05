@@ -302,6 +302,83 @@ router.post('/chat', async ({ response }) => {
 })
 ```
 
+## MCP servers
+
+`@c9up/polaris/mcp` connects to a [Model Context Protocol](https://modelcontextprotocol.io)
+server and turns its tools into polaris tools. polaris speaks the protocol
+itself: there is no SDK to install.
+
+```ts
+import { connectMcp } from '@c9up/polaris/mcp'
+
+const github = await connectMcp({
+  name: 'github',
+  server: {
+    type: 'http',
+    url: 'https://mcp.example.com/mcp',
+    token: () => oauth.accessToken('github'),
+  },
+  allow: ['search_issues', 'get_issue'],
+  prefix: 'github_',
+})
+
+const files = await connectMcp({
+  name: 'files',
+  server: { type: 'stdio', command: 'node', args: ['./mcp/files.js'] },
+  allow: 'all',
+})
+
+try {
+  await polaris.run({ messages, tools: [...github.tools, ...files.tools] })
+} finally {
+  await Promise.all([github.close(), files.close()])
+}
+```
+
+- `allow` is required. It lists the tools the model may see, by the server's
+  names, or is `'all'`. `client.skipped` lists the allowed tools the model
+  does not see, with the reason: a name the server does not offer, a name
+  outside `[a-zA-Z0-9_-]`, a schema keyword polaris does not check, or no
+  input schema.
+- `prefix` keeps the tool names of two servers apart. The server is still
+  called with its own name. polaris checks the input against the tool's
+  schema before calling the server, as for [`jsonSchema`](#a-tool-with-a-plain-json-schema).
+- Everything the server writes is untrusted, like any text that reaches the
+  model: tool descriptions, schemas, results and `client.server.instructions`.
+  A result can try to steer the model. Connect to servers you trust, and allow
+  only the tools you need.
+- What the model reads: text as it is, and an embedded resource as its text.
+  An image or audio clip becomes a mention (`[image: image/png, about 2048 bytes, not shown]`),
+  and a linked resource its URI. `structuredContent` is sent as JSON when the
+  result has no other content. A result the server flags `isError` is a tool
+  error, which the model reads.
+- Limits:
+  - `timeout` applies to each request, connecting included (default 60 s).
+    A call that times out, or whose run is cancelled, is cancelled at the
+    server too.
+  - A result larger than `maxResultBytes` (256 KiB) becomes a tool error.
+  - A message larger than `maxMessageBytes` (4 MiB) ends the connection.
+- When the server says its tool list changed, polaris reads the list again and
+  `client.tools` changes. A run that calls one of the server's tools gets the
+  new ones from its next request (see [Tools added during a run](#tools-added-during-a-run)).
+  A tool the server dropped answers with an error. If reading the list fails in
+  the background, the error goes to `onError`.
+- A stdio server inherits only `PATH`, `HOME`, `USER`, `SHELL`, `TERM` and
+  `LOGNAME` (their Windows counterparts on Windows), plus its own `env`: the
+  application's secrets are not passed on. Its stderr goes to the
+  application's, unless `stderr: 'ignore'`. On `close()`, polaris ends its
+  stdin, then sends `SIGTERM`, then `SIGKILL`, allowing 2 s at each step.
+- An HTTP server is spoken to over Streamable HTTP: one POST per message, and
+  the session id the server gives with every request. Redirects are refused.
+  Credentials go in `headers`, or in `token`, which polaris sends as a bearer
+  token. polaris asks `token` once, and again when the server answers 401.
+  Getting the token (the OAuth flow, its refresh) is up to the application.
+- Header values, tokens, `env` values and the URL's password are taken out of
+  error messages.
+- polaris speaks the protocol versions from 2024-11-05 to 2025-11-25
+  (`MCP_PROTOCOL_VERSIONS`), and uses only the server's tools: not its
+  resources, prompts or sampling.
+
 ## Structured output
 
 `extract()` asks for one JSON value that matches a schema, and returns it typed
@@ -704,6 +781,7 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_PROVIDER_REJECTED` | The provider rejected the request itself (400, 404…). HTTP status 502. |
 | `E_POLARIS_PROVIDER_UNREACHABLE` | The provider could not be reached. HTTP status 502. |
 | `E_POLARIS_PROVIDER_FAILED` | A provider error mentioned the call's key; the key is removed. |
+| `E_POLARIS_MCP` | An MCP server could not be started or reached, refused a request, broke the protocol or ran past `timeout`. HTTP status 502. |
 | `E_POLARIS_FAKE_NO_REPLY` | The test fake was asked for a reply it was not given. |
 | `E_POLARIS_ASSERTION_FAILED` | An assertion of the test fake does not hold. |
 | `E_POLARIS_NOT_BOOTED` | `services/main` was used before the provider booted. |

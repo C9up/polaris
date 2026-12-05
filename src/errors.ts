@@ -169,3 +169,14 @@ export const E_POLARIS_PROVIDER_FAILED = createError<[string, string]>(
 	"[polaris] the call to '%s' failed: %s",
 	"E_POLARIS_PROVIDER_FAILED",
 );
+
+/**
+ * An MCP server could not be started or reached, broke the protocol, or
+ * answered with an error. Its connection's secrets (headers, token, the
+ * environment given to a stdio server) are taken out of the message.
+ */
+export const E_POLARIS_MCP = createError<[string, string]>(
+	"[polaris] the MCP server '%s' failed: %s",
+	"E_POLARIS_MCP",
+	502,
+);

@@ -61,18 +61,21 @@ function holdsSecret(value: unknown, secrets: readonly string[]): boolean {
  * The error to raise for a failed call that was given `secrets`.
  *
  * An error that holds none of them is returned as it is. One that holds any is
- * replaced by `E_POLARIS_PROVIDER_FAILED`, whose message is the original one
- * with the secrets taken out, and which keeps no reference to the original.
+ * replaced by `E_POLARIS_PROVIDER_FAILED` (or what `replace` builds), whose
+ * message is the original one with the secrets taken out, and which keeps no
+ * reference to the original.
  */
 export function scrub(
 	error: unknown,
 	provider: string,
 	secrets: readonly (string | undefined)[],
+	replace: (provider: string, message: string) => Error = (name, message) =>
+		new E_POLARIS_PROVIDER_FAILED([name, message]),
 ): unknown {
 	const live = secrets.filter(
 		(secret): secret is string => typeof secret === "string" && secret !== "",
 	);
 	if (live.length === 0 || !holdsSecret(error, live)) return error;
 	const message = error instanceof Error ? error.message : String(error);
-	return new E_POLARIS_PROVIDER_FAILED([provider, redact(message, live)]);
+	return replace(provider, redact(message, live));
 }
