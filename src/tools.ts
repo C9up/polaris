@@ -207,7 +207,8 @@ function toContent(value: unknown): string {
 /** Called with every failed tool call, and the error the model does not see. */
 export type OnToolError = (error: unknown, call: ToolCallPart) => void;
 
-function isTool(value: unknown): value is PolarisTool {
+/** Whether `value` is a tool built by {@link defineTool}. */
+export function isTool(value: unknown): value is PolarisTool {
 	return (
 		typeof value === "object" &&
 		value !== null &&

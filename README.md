@@ -379,6 +379,116 @@ try {
   (`MCP_PROTOCOL_VERSIONS`), and uses only the server's tools: not its
   resources, prompts or sampling.
 
+## Offer your tools over MCP
+
+The same module serves the application's tools to outside agents (Claude
+Code, an IDE, another service), in two ways: a route of the application, over
+Streamable HTTP, and a stdio server, through a manifest and a worker.
+
+Put the tools you offer in one module. Export them as `default` or `tools`:
+a list, or a function (sync or async) that returns one. A function is where
+the application boots what its tools need (a database pool, a container),
+once.
+
+```ts
+// app/mcp/tools.ts
+import { app } from '#start/app'
+
+export default async function tools() {
+  await app.boot()
+  const cantons = await app.container.make(CantonService)
+  return [cantonRate(cantons), cantonHolidays(cantons)]
+}
+```
+
+Offer only the tools an agent should have: the module is the list. A tool
+that only reads is a safer first offer than one that writes.
+
+### A route of the application
+
+`mcpEndpoint` answers one request at a time, with no session: each POST
+carries one JSON-RPC message (`initialize`, `ping`, `tools/list`,
+`tools/call`) and gets JSON back.
+
+```ts
+import { mcpEndpoint } from '@c9up/polaris/mcp'
+import tools from '#app/mcp/tools'
+
+const mcp = mcpEndpoint({ tools: await tools(), name: 'cantons', version: '1.0.0' })
+
+router.post('/mcp', async ({ request, response }) => {
+  const answer = await mcp.handle({
+    method: request.method(),
+    header: (name) => request.header(name),
+    body: request.rawBuffer(),
+  })
+  response.status(answer.status)
+  for (const [name, value] of Object.entries(answer.headers)) response.header(name, value)
+  response.send(answer.body)
+}).use(middleware.auth())
+```
+
+`mcp.fetch(request)` does the same for a framework that hands over a Fetch
+API `Request` and expects a `Response`.
+
+- **Authentication is the application's.** The endpoint checks no identity:
+  mount it behind the middleware that checks the bearer token or the session.
+  Every caller that reaches it can list and call every tool of the list.
+- A request from a browser carries an `Origin`: it is refused with 403 unless
+  `allowedOrigins` lists it, so a page cannot drive the tools with a logged-in
+  user's cookies. Agents send none.
+- A body over `maxBodyBytes` (1 MiB) is refused with 413; `fetch` stops
+  reading it there. Set the framework's own body limit too. A body that is not JSON, a batch, a method other than POST or an
+  unsupported `MCP-Protocol-Version` are refused too (415, 400, 405, 400).
+- polaris checks the input against the tool's schema before running it.
+- A tool that fails answers the agent `The tool failed.` (or the message of a
+  `ToolError`): no stack trace, no error message that might hold a secret.
+  `onToolError` receives the real error, to log it.
+- A tool gets `timeout` (60 s) to finish. Past it, or when the client leaves
+  (`signal`), its run is cancelled and the agent told so.
+- The endpoint sends no server-sent stream and no notification: an agent
+  reads the tool list when it connects.
+
+### A stdio server: the manifest and the worker
+
+An agent that starts its MCP servers itself (Claude Code, an IDE) talks over
+stdio. The application then writes a manifest, `tools.json`, at build time:
+
+```ts
+import { writeToolsManifest } from '@c9up/polaris/mcp'
+
+await writeToolsManifest({ module: 'build/app/mcp/tools.js', output: 'build/tools.json' })
+```
+
+It holds the tools' definitions, the path to the module and the path to the
+polaris worker, both relative to the manifest. The server that reads it, such
+as `ream mcp:serve`, answers `initialize` and `tools/list` from the manifest,
+without starting Node, and starts the worker for the first call:
+`node <worker> <tools.json>`. The worker imports the module once and runs the
+calls until its stdin ends.
+
+The worker speaks one JSON object per line, both ways (protocol 1,
+`WORKER_PROTOCOL`):
+
+| From | Line | Meaning |
+|---|---|---|
+| worker | `{"type":"ready","protocol":1}` | The tools are loaded. Always the first line. |
+| worker | `{"type":"failed","message":"..."}` | The module could not be loaded. The worker exits with code 1. |
+| parent | `{"type":"call","id":1,"name":"canton_rate","input":{...}}` | Run a tool. `id` is a string or a number. |
+| parent | `{"type":"cancel","id":1}` | Cancel a running call. |
+| worker | `{"type":"result","id":1,"ok":true,"content":"..."}` | The call's answer. `ok: false` is a failure meant for the agent. |
+| worker | `{"type":"error","id":null,"message":"..."}` | A line the worker could not read, or a call it refused. |
+
+- Calls run side by side. Each call is answered once, even when it is
+  cancelled.
+- An unknown tool, an input the schema refuses or a failing tool is a result
+  with `ok: false`, never a crash. A line over 4 MiB is answered with an
+  `error` and skipped.
+- stdout carries only the protocol. What the application writes there
+  (`console.log`) goes to stderr, with the tools' errors and their stacks.
+- A manifest that asks for another protocol is refused with `failed`: write
+  it again with the polaris that runs it.
+
 ## Structured output
 
 `extract()` asks for one JSON value that matches a schema, and returns it typed
