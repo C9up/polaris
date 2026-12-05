@@ -73,7 +73,9 @@ export type {
 } from "./testing/FakeProvider.js";
 export {
 	defineTool,
+	type ExecuteContext,
 	type JsonSchemaToolSpec,
+	MAX_RUN_TOOLS,
 	type PolarisTool,
 	type ToolContext,
 	ToolError,

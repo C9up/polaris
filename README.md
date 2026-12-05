@@ -222,6 +222,49 @@ const weather = defineTool<{ city: string }>({
 `jsonSchema(schema)` wraps a JSON Schema as a Standard Schema, for anywhere
 else polaris takes one.
 
+### Tools added during a run
+
+A tool can add tools to its run, so loading a skill or a server's tools does
+not mean declaring every tool upfront. The handler calls `context.addTools()`;
+the model can call the new tools from the run's next request:
+
+```ts
+const rate = defineTool({ name: 'canton_rate', /* ... */ })
+
+const loadTaxTools = defineTool({
+  name: 'load_tax_tools',
+  description: 'Make the tax tools available',
+  inputSchema: { type: 'object', properties: {} },
+  run: (_input, { addTools }) => {
+    addTools([rate])
+    return 'The tax tools are loaded.'
+  },
+})
+
+// Tools added when loaded: the request after the load sends `canton_rate`.
+await polaris.run({ messages, tools: [loadTaxTools] })
+
+// Declared upfront: `canton_rate` is sent from the first request, and callable once loaded.
+await polaris.run({ messages, tools: [loadTaxTools], inactiveTools: [rate], cache: true })
+```
+
+- The tools of one turn are added once the turn is answered: the other calls of
+  that turn do not see them.
+- Adding a tool already in the run does nothing, so loading twice is harmless.
+  Another tool under a name the run has is refused with a `ToolError`, which the
+  model reads, and nothing of that batch is added. A run holds at most
+  `MAX_RUN_TOOLS` (128) tools, active and inactive.
+- `maxSteps`, `maxToolCalls` and budgets count added tools as the others.
+
+Which mode pays off depends on the prompt cache: the tools sent are the start
+of the cached prefix, so adding one makes the next request write the prefix
+again, once per load. That is fine for a run that loads rarely, or a few times
+over many steps. With `inactiveTools`, the tools sent never change and the
+prefix stays cached through the whole run; a call to an inactive tool is
+answered with an error the model can read, until a tool adds it. It pays off
+for long runs over a known set of tools, at the price of sending them all from
+the first request.
+
 ### Stream a tool run
 
 `streamRun()` is `run()` read as it is written: the events of each step as

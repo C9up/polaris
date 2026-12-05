@@ -25,6 +25,7 @@ import {
 import {
 	checkToolCalls,
 	type PolarisTool,
+	RunTools,
 	runToolCall,
 	runToolCalls,
 	tooManySteps,
@@ -70,6 +71,13 @@ export interface CallOptions {
 /** A request whose tools polaris runs itself. */
 export type RunRequest = Omit<ChatRequest, "tools"> & {
 	readonly tools: readonly PolarisTool[];
+	/**
+	 * Tools sent from the first request but not callable until a tool of the
+	 * run adds them (`context.addTools`): the tools sent never change, so a
+	 * cached prefix stays valid. A call to one before then is answered with a
+	 * tool error.
+	 */
+	readonly inactiveTools?: readonly PolarisTool[];
 };
 
 export interface RunOptions extends CallOptions {
@@ -303,9 +311,9 @@ export class PolarisClient {
 	 */
 	async run(request: RunRequest, options: RunOptions = {}): Promise<RunResult> {
 		const { maxSteps, maxToolCalls } = limitsOf(options);
-		const tools = new Map(request.tools.map((tool) => [tool.name, tool]));
-		const signal = options.signal ?? new AbortController().signal;
 		const tally = new RunTally(request);
+		const tools = tally.tools;
+		const signal = options.signal ?? new AbortController().signal;
 
 		for (let step = 1; step <= maxSteps; step++) {
 			const response = await this.chat(tally.nextRequest(), options);
@@ -332,13 +340,13 @@ export class PolarisClient {
 		options: RunOptions = {},
 	): AsyncGenerator<RunEvent, void, undefined> {
 		const { maxSteps, maxToolCalls } = limitsOf(options);
-		const tools = new Map(request.tools.map((tool) => [tool.name, tool]));
+		const tally = new RunTally(request);
+		const tools = tally.tools;
 		const stop = new AbortController();
 		const signal = options.signal
 			? AbortSignal.any([options.signal, stop.signal])
 			: stop.signal;
 		const stepOptions: RunOptions = { ...options, signal };
-		const tally = new RunTally(request);
 
 		try {
 			for (let step = 1; step <= maxSteps; step++) {
@@ -715,8 +723,9 @@ function limitsOf(options: RunOptions): {
 
 /** What a run has said and spent so far. */
 class RunTally {
-	readonly #request: RunRequest;
-	readonly #definitions: ChatRequest["tools"];
+	readonly #request: ChatRequest;
+	/** The run's tools, which its handlers may add to. */
+	readonly tools: RunTools;
 	readonly #messages: Message[];
 	#usage: Usage = NO_USAGE;
 	#cost: Cost | undefined;
@@ -724,8 +733,9 @@ class RunTally {
 	#usageUnknown = false;
 
 	constructor(request: RunRequest) {
-		this.#request = request;
-		this.#definitions = request.tools.map((tool) => tool.definition);
+		const { tools, inactiveTools, ...rest } = request;
+		this.#request = rest;
+		this.tools = new RunTools(tools, inactiveTools);
 		this.#messages = [...request.messages];
 	}
 
@@ -738,7 +748,7 @@ class RunTally {
 		return {
 			...this.#request,
 			messages: [...this.#messages],
-			tools: this.#definitions,
+			tools: this.tools.definitions(),
 		};
 	}
 
@@ -760,6 +770,7 @@ class RunTally {
 
 	/** Put the tools' answers in the history, in one message. */
 	answer(results: readonly ToolResultPart[]): void {
+		this.tools.commit();
 		this.#messages.push({ role: "user", content: [...results] });
 	}
 

@@ -466,6 +466,60 @@ describe("Anthropic request", () => {
 		});
 	});
 
+	it("keeps a run's cached prefix as it was with inactive tools, and grows it when tools are added", async () => {
+		const lookup = defineTool({
+			name: "lookup",
+			description: "Look a canton up",
+			inputSchema: { type: "object", properties: {} },
+			run: () => "GE",
+		});
+		const loader = (inactive: boolean) =>
+			defineTool({
+				name: "load",
+				description: "Load the canton tools",
+				inputSchema: { type: "object", properties: {} },
+				run: (_input, { addTools }) => {
+					addTools([lookup]);
+					return inactive ? "loaded" : "added";
+				},
+			});
+		const use = (id: string, name: string) => ({
+			type: "tool_use",
+			id,
+			name,
+			input: {},
+		});
+		const names = (body: Record<string, unknown>) =>
+			(body.tools as { name: string }[]).map((tool) => tool.name);
+
+		for (const inactive of [false, true]) {
+			const { fetch, sent } = stub(
+				json(message([use("toolu_1", "load")], "tool_use")),
+				json(message([use("toolu_2", "lookup")], "tool_use")),
+				json(message([])),
+			);
+			const result = await claude(fetch).run({
+				...ask(),
+				cache: true,
+				tools: [loader(inactive)],
+				...(inactive ? { inactiveTools: [lookup] } : {}),
+			});
+			expect(result.steps).toBe(3);
+			for (const request of sent) {
+				expect(request.body.cache_control).toEqual({ type: "ephemeral" });
+			}
+			expect(sent.map((request) => names(request.body))).toEqual(
+				inactive
+					? [
+							["load", "lookup"],
+							["load", "lookup"],
+							["load", "lookup"],
+						]
+					: [["load"], ["load", "lookup"], ["load", "lookup"]],
+			);
+		}
+	});
+
 	it("prices cache reads and writes at their own rates", async () => {
 		const { fetch } = stub(
 			json({
