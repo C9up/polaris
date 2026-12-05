@@ -187,6 +187,41 @@ Schema v1, as rune's schemas do. polaris itself depends on no validation
 library. A returned string goes to the model as it is; anything else is sent as
 JSON.
 
+### A tool with a plain JSON Schema
+
+A tool whose input is already described by JSON Schema (one from an MCP server,
+from a skill, or written by hand) takes `inputSchema` in place of `schema`:
+
+```ts
+const weather = defineTool<{ city: string }>({
+  name: 'weather',
+  description: 'The weather in a city',
+  inputSchema: {
+    type: 'object',
+    properties: { city: { type: 'string', minLength: 2 } },
+    required: ['city'],
+  },
+  run: ({ city }) => forecasts.today(city),
+})
+```
+
+- The schema goes to the provider as it was given, without its `$schema` key.
+- polaris checks the model's input against it before `run`, as it does with
+  rune. The type parameter only types the handler's input: nothing checks it
+  against the schema.
+- The schema itself is checked when the tool is defined. Each keyword must be
+  one polaris checks, or an annotation (`description`, `default`, `format`...);
+  any other keyword (`if`, `nullable`, a remote `$ref`) is refused with
+  `E_POLARIS_INVALID_REQUEST`, so a schema is never half-checked.
+  `JSON_SCHEMA_KEYWORDS` lists them. `format` is sent but not checked, as JSON
+  Schema has it by default.
+- A schema must describe an object, be at most 256 KiB as JSON and 32 levels
+  deep; `$ref` points inside the schema (`#/$defs/...`, `#/definitions/...`).
+- Defaults are not filled in: the handler gets the input as the model wrote it.
+
+`jsonSchema(schema)` wraps a JSON Schema as a Standard Schema, for anywhere
+else polaris takes one.
+
 ### Stream a tool run
 
 `streamRun()` is `run()` read as it is written: the events of each step as

@@ -1,8 +1,8 @@
 /**
  * Tools the model may call, and the loop that runs them.
  *
- * A tool's input is described by a {@link StandardSchema}: a rune schema
- * (`rune.create({...})`) is one.
+ * A tool's input is described by a {@link StandardSchema} (a rune schema,
+ * `rune.create({...})`, is one), or by a plain JSON Schema (`inputSchema`).
  */
 
 import {
@@ -10,6 +10,7 @@ import {
 	E_POLARIS_TOO_MANY_STEPS,
 	E_POLARIS_TOO_MANY_TOOL_CALLS,
 } from "./errors.js";
+import { jsonSchema } from "./json-schema.js";
 import {
 	describeIssues,
 	objectJsonSchema,
@@ -17,7 +18,12 @@ import {
 	type SchemaResult,
 	type StandardSchema,
 } from "./schema.js";
-import type { ToolCallPart, ToolDefinition, ToolResultPart } from "./types.js";
+import type {
+	JsonSchema,
+	ToolCallPart,
+	ToolDefinition,
+	ToolResultPart,
+} from "./types.js";
 
 /** What a tool's handler is given besides its input. */
 export interface ToolContext {
@@ -70,6 +76,19 @@ export interface ToolSpec<S extends StandardSchema> {
 	run(input: SchemaOutput<S>, context: ToolContext): unknown;
 }
 
+/**
+ * A tool whose input is described by a plain JSON Schema, checked by polaris
+ * (see {@link jsonSchema} for the keywords it checks). `I` is what the input
+ * is typed as.
+ */
+export interface JsonSchemaToolSpec<I = Record<string, unknown>> {
+	readonly name: string;
+	readonly description: string;
+	/** An object schema: `{ type: 'object', properties: {...}, required: [...] }`. */
+	readonly inputSchema: JsonSchema;
+	run(input: I, context: ToolContext): unknown;
+}
+
 const TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/;
 const FAILED = "The tool failed.";
 
@@ -82,23 +101,51 @@ const FAILED = "The tool failed.";
  *     schema: rune.create({ canton: rune.string() }),
  *     run: async ({ canton }) => rules.find(canton),
  *   })
+ *
+ * or by a plain JSON Schema, as an MCP server or a skill gives it:
+ *
+ *   defineTool({
+ *     name: 'canton_rule',
+ *     description: 'Look up a tax rule for a Swiss canton',
+ *     inputSchema: { type: 'object', properties: { canton: { type: 'string' } }, required: ['canton'] },
+ *     run: async ({ canton }) => rules.find(String(canton)),
+ *   })
  */
 export function defineTool<S extends StandardSchema>(
 	spec: ToolSpec<S>,
+): PolarisTool;
+export function defineTool<I = Record<string, unknown>>(
+	spec: JsonSchemaToolSpec<I>,
+): PolarisTool;
+export function defineTool(
+	spec: ToolSpec<StandardSchema> | JsonSchemaToolSpec<unknown>,
 ): PolarisTool {
 	if (!TOOL_NAME.test(spec.name)) {
 		throw new E_POLARIS_INVALID_REQUEST([
 			`a tool name is 1 to 64 letters, digits, '_' or '-'; '${spec.name}' is not`,
 		]);
 	}
-	const standard = spec.schema["~standard"];
-	const inputSchema = objectJsonSchema(spec.schema, `tool '${spec.name}'`);
+	const label = `tool '${spec.name}'`;
+	const hasSchema = "schema" in spec && spec.schema !== undefined;
+	const hasInputSchema =
+		"inputSchema" in spec && spec.inputSchema !== undefined;
+	if (hasSchema === hasInputSchema) {
+		throw new E_POLARIS_INVALID_REQUEST([
+			`${label} takes one of \`schema\` (a Standard Schema) and \`inputSchema\` (a JSON Schema)`,
+		]);
+	}
+	const schema: StandardSchema = hasSchema
+		? (spec as ToolSpec<StandardSchema>).schema
+		: jsonSchema((spec as JsonSchemaToolSpec<unknown>).inputSchema, label);
+	const standard = schema["~standard"];
+	const inputSchema = objectJsonSchema(schema, label);
+	const run = spec.run as (input: unknown, context: ToolContext) => unknown;
 
 	return {
 		name: spec.name,
 		definition: { name: spec.name, description: spec.description, inputSchema },
 		async execute(call, context) {
-			let result: SchemaResult<SchemaOutput<S>>;
+			let result: SchemaResult<unknown>;
 			try {
 				result = await standard.validate(call.input);
 			} catch (error) {
@@ -114,7 +161,7 @@ export function defineTool<S extends StandardSchema>(
 			try {
 				return {
 					ok: true,
-					content: toContent(await spec.run(result.value, context)),
+					content: toContent(await run(result.value, context)),
 				};
 			} catch (error) {
 				return {

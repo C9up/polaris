@@ -9,6 +9,7 @@ import * as errors from "../src/errors.js";
 import { Polaris } from "../src/Polaris.js";
 import type { AnthropicConfig } from "../src/providers.js";
 import { providers } from "../src/providers.js";
+import { defineTool } from "../src/tools.js";
 import type { ChatRequest, StreamEvent, Transport } from "../src/types.js";
 import { ask, rejection } from "./helpers.js";
 
@@ -291,6 +292,34 @@ describe("Anthropic request", () => {
 				},
 			},
 		});
+	});
+
+	it("sends a JSON Schema tool's schema as it was given", async () => {
+		const inputSchema = {
+			type: "object",
+			properties: {
+				canton: { $ref: "#/$defs/canton" },
+				year: { anyOf: [{ type: "integer", minimum: 2000 }, { type: "null" }] },
+			},
+			required: ["canton"],
+			additionalProperties: false,
+			$defs: { canton: { type: "string", pattern: "^[A-Z]{2}$" } },
+		};
+		const tool = defineTool({
+			name: "lookup",
+			description: "Find a canton rule",
+			inputSchema,
+			run: () => "",
+		});
+		const { fetch, sent } = stub(json(message([])));
+		await claude(fetch).chat({ ...ask(), tools: [tool.definition] });
+		expect(sent[0]?.body.tools).toEqual([
+			{
+				name: "lookup",
+				description: "Find a canton rule",
+				input_schema: inputSchema,
+			},
+		]);
 	});
 
 	it("rewrites an output schema into what Claude's structured output takes", async () => {
