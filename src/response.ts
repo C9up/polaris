@@ -54,13 +54,14 @@ export function isUsage(usage: Usage): boolean {
 
 /**
  * Build a {@link ChatResponse} from what a provider returned: `text` and
- * `toolCalls` are derived from `content`, and missing usage counts are 0.
+ * `toolCalls` are derived from `content`.
  * Drivers build their responses with it, so the derived fields cannot drift
  * from the content they summarize.
  *
- * Usage the provider did not report, or reported with a count that cannot be
- * one (negative, fractional, not a number), is marked `usageUnknown`: the
- * wrong count is 0, and the call is not priced from it. A count of 0 would
+ * Usage the provider did not report, reported without its input or output
+ * count, or with a count that cannot be one (negative, fractional, not a
+ * number), is marked `usageUnknown`: the wrong count is 0, and the call is
+ * not priced from it. Cache counts left out are 0. A count of 0 would
  * otherwise settle the call's budget as free.
  */
 export function createResponse(input: ResponseInput): ChatResponse {
@@ -87,17 +88,20 @@ function readUsage(
 	reported: ResponseInput["usage"],
 ): Pick<ChatResponse, "usage" | "usageUnknown"> {
 	let unknown = reported === undefined;
-	const count = (value: unknown): number => {
-		if (value === undefined) return 0;
+	// Input and output are always reported by a provider that reports usage:
+	// one left out (a gateway's `usage: {}`) would price the call as free. The
+	// cache counts are left out by providers without a cache.
+	const count = (value: unknown, required: boolean): number => {
+		if (value === undefined && !required) return 0;
 		if (isTokenCount(value)) return value;
 		unknown = true;
 		return 0;
 	};
 	const usage: Usage = {
-		inputTokens: count(reported?.inputTokens),
-		outputTokens: count(reported?.outputTokens),
-		cacheReadTokens: count(reported?.cacheReadTokens),
-		cacheWriteTokens: count(reported?.cacheWriteTokens),
+		inputTokens: count(reported?.inputTokens, true),
+		outputTokens: count(reported?.outputTokens, true),
+		cacheReadTokens: count(reported?.cacheReadTokens, false),
+		cacheWriteTokens: count(reported?.cacheWriteTokens, false),
 	};
 	return unknown ? { usage, usageUnknown: true } : { usage };
 }

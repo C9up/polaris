@@ -571,6 +571,7 @@ describe("OpenAI-compatible stream", () => {
 			},
 		],
 		["a negative count", { prompt_tokens: 5, completion_tokens: -40 }],
+		["no completion count", { prompt_tokens: 5 }],
 		[
 			"a count that is not a number",
 			{ prompt_tokens: "5", completion_tokens: 1 },

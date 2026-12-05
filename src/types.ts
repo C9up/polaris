@@ -208,8 +208,9 @@ export interface ChatResponse {
 	readonly stopReason: StopReason;
 	readonly usage: Usage;
 	/**
-	 * The provider reported no token counts, or counts that cannot be right
-	 * (negative, fractional): `usage` holds 0 where it had nothing usable, the
+	 * The provider reported no token counts, left out the input or output
+	 * count, or reported counts that cannot be right (negative, fractional):
+	 * `usage` holds 0 where it had nothing usable, the
 	 * response has no `cost`, and a budget keeps the call's estimate.
 	 */
 	readonly usageUnknown?: boolean;

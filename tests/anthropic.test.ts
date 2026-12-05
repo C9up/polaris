@@ -348,6 +348,35 @@ describe("Anthropic request", () => {
 		expect(response.usage.outputTokens).toBe(20);
 	});
 
+	it.each([
+		["empty usage", {}],
+		["no output count", { input_tokens: 50 }],
+	])(
+		"marks %s unknown, so a gateway's reply is not priced as free",
+		async (_case, usage) => {
+			const { fetch } = stub(json({ ...message([TEXT]), usage }));
+			const response = await claude(fetch).chat(ask());
+			expect(response.usageUnknown).toBe(true);
+		},
+	);
+
+	it("keeps a usage without cache counts known", async () => {
+		const { fetch } = stub(
+			json({
+				...message([TEXT]),
+				usage: { input_tokens: 5, output_tokens: 7 },
+			}),
+		);
+		const response = await claude(fetch).chat(ask());
+		expect(response.usageUnknown).toBeUndefined();
+		expect(response.usage).toEqual({
+			inputTokens: 5,
+			outputTokens: 7,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+		});
+	});
+
 	it("uses the call's own key instead of the configured one", async () => {
 		const { fetch, sent } = stub(json(message([])));
 		await claude(fetch).chat(ask(), { apiKey: "sk-ant-account-0002" });
