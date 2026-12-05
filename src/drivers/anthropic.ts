@@ -19,6 +19,7 @@ import {
 import { MAX_TIMEOUT } from "../PolarisClient.js";
 
 import { createResponse } from "../response.js";
+import { serverToolsProblem } from "../server-tools.js";
 import type {
 	AssistantPart,
 	ChatRequest,
@@ -31,6 +32,7 @@ import type {
 	Origin,
 	PolarisDriver,
 	ProviderFactory,
+	ServerTools,
 	StopReason,
 	StreamEvent,
 	ToolCallPart,
@@ -47,6 +49,15 @@ type MessageParam = Anthropic.Beta.BetaMessageParam;
 const PROVIDER = "anthropic";
 /** What the server-side refusal fallback needs turned on. */
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
+/** What the MCP connector (`mcp_servers`) needs turned on. */
+const MCP_BETA = "mcp-client-2025-11-20";
+/** The code execution tool, which runs skills too. */
+const CODE_EXECUTION = {
+	type: "code_execution_20260521",
+	name: "code_execution",
+} as const;
+/** The most skills one request may load. */
+const MAX_SKILLS = 20;
 /** Output limits when the request sets none: the SDK's own guidance. */
 const DEFAULT_MAX_TOKENS = 16_000;
 const DEFAULT_STREAM_MAX_TOKENS = 64_000;
@@ -75,12 +86,18 @@ export interface AnthropicConfig {
 	readonly fallbacks?: "default" | readonly { readonly model: string }[];
 	/** Further `anthropic-beta` flags sent with every request. */
 	readonly betas?: readonly string[];
+	/**
+	 * Server-side tools every request gets: code execution, skills, MCP
+	 * servers. Each one a request's `server` sets replaces this one's.
+	 */
+	readonly server?: Omit<ServerTools, "container">;
 }
 
 const FEATURES: DriverFeatures = {
 	tools: true,
 	structuredOutput: true,
 	images: true,
+	serverTools: true,
 };
 
 /** A provider factory for Claude: `providers: { claude: anthropic({ model }) }`. */
@@ -142,6 +159,9 @@ class AnthropicDriver implements PolarisDriver {
 			this.#config.apiKey,
 			env?.ANTHROPIC_API_KEY,
 			env?.ANTHROPIC_AUTH_TOKEN,
+			...(this.#config.server?.mcpServers ?? []).map(
+				(mcp) => mcp.authorizationToken,
+			),
 		].filter((secret): secret is string => typeof secret === "string");
 	}
 
@@ -163,6 +183,13 @@ class AnthropicDriver implements PolarisDriver {
 			throw new E_POLARIS_INVALID_CONFIG([
 				"the Anthropic driver's `maxRetries` must be an integer, 0 or more",
 			]);
+		}
+		const problem =
+			config.server !== undefined
+				? serverToolsProblem(config.server)
+				: undefined;
+		if (problem !== undefined) {
+			throw new E_POLARIS_INVALID_CONFIG([`the Anthropic driver's ${problem}`]);
 		}
 		this.#config = config;
 		this.defaults = {
@@ -247,9 +274,13 @@ class AnthropicDriver implements PolarisDriver {
 	): Params {
 		const config = this.#config;
 		const extra = providerOptions(request);
+		const server = serverParams(config.server, request);
 		const betas = [
-			...(config.betas ?? []),
-			...(config.fallbacks !== undefined ? [FALLBACK_BETA] : []),
+			...new Set([
+				...(config.betas ?? []),
+				...(config.fallbacks !== undefined ? [FALLBACK_BETA] : []),
+				...server.betas,
+			]),
 		];
 		const outputConfig: Anthropic.Beta.BetaOutputConfig = {
 			...(request.effort !== undefined ? { effort: request.effort } : {}),
@@ -262,7 +293,14 @@ class AnthropicDriver implements PolarisDriver {
 					}
 				: {}),
 		};
-		const tools = request.tools ?? [];
+		const tools: Anthropic.Beta.BetaToolUnion[] = [
+			...(request.tools ?? []).map((tool) => ({
+				name: tool.name,
+				description: tool.description,
+				input_schema: inputSchema(tool.name, tool.inputSchema),
+			})),
+			...server.tools,
+		];
 
 		return {
 			// Before the raw fields, so `providerOptions.anthropic` can refine it
@@ -278,15 +316,8 @@ class AnthropicDriver implements PolarisDriver {
 				(streaming ? DEFAULT_STREAM_MAX_TOKENS : DEFAULT_MAX_TOKENS),
 			messages: toMessageParams(request.messages),
 			...(request.system !== undefined ? { system: request.system } : {}),
-			...(tools.length > 0
-				? {
-						tools: tools.map((tool) => ({
-							name: tool.name,
-							description: tool.description,
-							input_schema: inputSchema(tool.name, tool.inputSchema),
-						})),
-					}
-				: {}),
+			...(tools.length > 0 ? { tools } : {}),
+			...server.fields,
 			...(request.toolChoice !== undefined
 				? { tool_choice: { type: request.toolChoice } }
 				: {}),
@@ -309,6 +340,97 @@ class AnthropicDriver implements PolarisDriver {
 			...(betas.length > 0 ? { betas } : {}),
 		};
 	}
+}
+
+/** What a request's server-side tools add to it. */
+interface ServerParams {
+	readonly tools: Anthropic.Beta.BetaToolUnion[];
+	readonly fields: Pick<Params, "container" | "mcp_servers">;
+	readonly betas: readonly string[];
+}
+
+/**
+ * The request fields for the server-side tools: the config's, each one the
+ * request sets replacing it. Skills run in the code execution container, so
+ * they bring its tool; each MCP server is named by one `mcp_toolset`.
+ */
+function serverParams(
+	defaults: AnthropicConfig["server"],
+	request: ChatRequest,
+): ServerParams {
+	const asked = request.server;
+	const skills = asked?.skills ?? defaults?.skills ?? [];
+	const mcpServers = asked?.mcpServers ?? defaults?.mcpServers ?? [];
+	const codeExecution =
+		skills.length > 0 ||
+		(asked?.codeExecution ?? defaults?.codeExecution) === true;
+	const container = asked?.container;
+
+	if (skills.length > MAX_SKILLS) {
+		throw new E_POLARIS_INVALID_REQUEST([
+			`Claude loads at most ${MAX_SKILLS} skills per request, not ${skills.length}`,
+		]);
+	}
+	if (
+		codeExecution &&
+		(request.tools ?? []).some((tool) => tool.name === CODE_EXECUTION.name)
+	) {
+		throw new E_POLARIS_INVALID_REQUEST([
+			`a tool is named '${CODE_EXECUTION.name}', the name of Claude's code execution tool`,
+		]);
+	}
+
+	const tools: Anthropic.Beta.BetaToolUnion[] = [
+		...(codeExecution ? [CODE_EXECUTION] : []),
+		...mcpServers.map(
+			(mcp): Anthropic.Beta.BetaMCPToolset => ({
+				type: "mcp_toolset",
+				mcp_server_name: mcp.name,
+				// Only the tools named: the others are turned off.
+				...(mcp.tools !== undefined
+					? {
+							default_config: { enabled: false },
+							configs: Object.fromEntries(
+								mcp.tools.map((tool) => [tool, { enabled: true }]),
+							),
+						}
+					: {}),
+			}),
+		),
+	];
+	const fields: ServerParams["fields"] = {
+		...(skills.length > 0
+			? {
+					container: {
+						...(container !== undefined ? { id: container } : {}),
+						skills: skills.map((skill) => ({
+							type: skill.source,
+							skill_id: skill.id,
+							version: skill.version ?? "latest",
+						})),
+					},
+				}
+			: container !== undefined
+				? { container }
+				: {}),
+		...(mcpServers.length > 0
+			? {
+					mcp_servers: mcpServers.map((mcp) => ({
+						type: "url" as const,
+						name: mcp.name,
+						url: mcp.url,
+						...(mcp.authorizationToken !== undefined
+							? { authorization_token: mcp.authorizationToken }
+							: {}),
+					})),
+				}
+			: {}),
+	};
+	return {
+		tools,
+		fields,
+		betas: mcpServers.length > 0 ? [MCP_BETA] : [],
+	};
 }
 
 /** A structured output's schema as Claude takes it; a schema it cannot take is the request's fault. */
@@ -450,9 +572,43 @@ function toResponse(message: Anthropic.Beta.BetaMessage): ChatResponse {
 						outputTokens: message.usage.output_tokens,
 						cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
 						cacheWriteTokens: message.usage.cache_creation_input_tokens ?? 0,
+						serverToolUse: serverToolUse(message.usage.server_tool_use),
 					}
 				: undefined,
+		...readContainer(message.container),
 	});
+}
+
+/**
+ * The server tool counters, renamed: `code_execution_requests` becomes
+ * `codeExecutionRequests`. Read whole, the SDK types only some of them.
+ */
+function serverToolUse(reported: unknown): Record<string, unknown> | undefined {
+	if (typeof reported !== "object" || reported === null) return undefined;
+	return Object.fromEntries(
+		Object.entries(reported).map(([counter, count]) => [
+			counter.replace(/_([a-z0-9])/g, (_, letter: string) =>
+				letter.toUpperCase(),
+			),
+			count,
+		]),
+	);
+}
+
+/** The reply's container, when it ran code in one. */
+function readContainer(
+	container: unknown,
+): { container: { id: string; expiresAt?: string } } | Record<string, never> {
+	if (typeof container !== "object" || container === null) return {};
+	const id: unknown = Reflect.get(container, "id");
+	if (typeof id !== "string" || id === "") return {};
+	const expiresAt: unknown = Reflect.get(container, "expires_at");
+	return {
+		container: {
+			id,
+			...(typeof expiresAt === "string" ? { expiresAt } : {}),
+		},
+	};
 }
 
 function toPart(block: Block): AssistantPart {

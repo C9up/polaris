@@ -81,7 +81,7 @@ export interface OpenAICompatibleConfig {
 	 * images off. Declare what your model does, and polaris refuses the rest
 	 * before sending.
 	 */
-	readonly features?: Partial<DriverFeatures>;
+	readonly features?: Partial<Omit<DriverFeatures, "serverTools">>;
 	/** Output limit when a request sets none. Default 16 000. */
 	readonly maxTokens?: number;
 	/**
@@ -197,6 +197,8 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			structuredOutput: true,
 			images: false,
 			...config.features,
+			// The Chat Completions API has no server-side tools to send them to.
+			serverTools: false,
 		};
 		this.defaults = {
 			model: config.model,

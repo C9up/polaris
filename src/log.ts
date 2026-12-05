@@ -5,6 +5,7 @@
  */
 
 import type { Cost } from "./cost.js";
+import { withoutServerSecrets } from "./server-tools.js";
 import type {
 	ChatRequest,
 	ChatResponse,
@@ -62,7 +63,8 @@ export async function writeLog(
 		const full: ExchangeEntry = log.content
 			? {
 					...entry,
-					request: content.request,
+					// MCP tokens are credentials, never content.
+					request: withoutServerSecrets(content.request),
 					...(content.response !== undefined
 						? { response: content.response }
 						: {}),

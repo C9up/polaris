@@ -1,6 +1,7 @@
 import type {
 	AssistantPart,
 	ChatResponse,
+	ServerContainer,
 	StopReason,
 	ToolCallPart,
 	Usage,
@@ -17,6 +18,8 @@ export interface ResponseInput {
 	 * when it reported none.
 	 */
 	readonly usage?: { readonly [K in keyof Usage]?: unknown };
+	/** The provider's container the reply ran code in. */
+	readonly container?: ServerContainer;
 }
 
 /** Usage of nothing yet: what a sum of usages starts from. */
@@ -29,12 +32,29 @@ export const NO_USAGE: Usage = {
 
 /** Two usages added up: the cost of a run or of several attempts. */
 export function addUsage(a: Usage, b: Usage): Usage {
+	const serverToolUse = addCounters(a.serverToolUse, b.serverToolUse);
 	return {
 		inputTokens: a.inputTokens + b.inputTokens,
 		outputTokens: a.outputTokens + b.outputTokens,
 		cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
 		cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+		...(serverToolUse !== undefined ? { serverToolUse } : {}),
 	};
+}
+
+type Counters = NonNullable<Usage["serverToolUse"]>;
+
+function addCounters(
+	a: Counters | undefined,
+	b: Counters | undefined,
+): Counters | undefined {
+	if (a === undefined) return b;
+	if (b === undefined) return a;
+	const sum: Record<string, number> = { ...a };
+	for (const [counter, count] of Object.entries(b)) {
+		sum[counter] = (sum[counter] ?? 0) + count;
+	}
+	return sum;
 }
 
 /** Whether `value` can be a count of tokens: a whole number, 0 or more. */
@@ -81,6 +101,7 @@ export function createResponse(input: ResponseInput): ChatResponse {
 		toolCalls,
 		stopReason: input.stopReason,
 		...readUsage(input.usage),
+		...(input.container !== undefined ? { container: input.container } : {}),
 	};
 }
 
@@ -97,11 +118,26 @@ function readUsage(
 		unknown = true;
 		return 0;
 	};
-	const usage: Usage = {
+	let usage: Usage = {
 		inputTokens: count(reported?.inputTokens, true),
 		outputTokens: count(reported?.outputTokens, true),
 		cacheReadTokens: count(reported?.cacheReadTokens, false),
 		cacheWriteTokens: count(reported?.cacheWriteTokens, false),
 	};
+	const serverToolUse = readCounters(reported?.serverToolUse);
+	if (serverToolUse !== undefined) usage = { ...usage, serverToolUse };
 	return unknown ? { usage, usageUnknown: true } : { usage };
+}
+
+/**
+ * The server tool counters that can be counts. They price nothing, so one
+ * that cannot be a count is left out rather than marking the usage unknown.
+ */
+function readCounters(reported: unknown): Counters | undefined {
+	if (typeof reported !== "object" || reported === null) return undefined;
+	const counters: Record<string, number> = {};
+	for (const [counter, count] of Object.entries(reported)) {
+		if (isTokenCount(count)) counters[counter] = count;
+	}
+	return Object.keys(counters).length > 0 ? counters : undefined;
 }

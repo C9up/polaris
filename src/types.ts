@@ -149,10 +149,62 @@ export interface ChatRequest {
 	 */
 	readonly cache?: boolean;
 	/**
+	 * Tools the provider runs on its own servers: code execution, its skills,
+	 * and the MCP servers it calls itself. Only the drivers that declare the
+	 * `serverTools` feature take it (Anthropic); the others refuse the request
+	 * with `E_POLARIS_UNSUPPORTED`.
+	 */
+	readonly server?: ServerTools;
+	/**
 	 * Provider-specific fields, passed through by the driver that knows them
 	 * and ignored by the others.
 	 */
 	readonly providerOptions?: { readonly [provider: string]: unknown };
+}
+
+/**
+ * What a provider runs on its own side for a request. Its tool calls never
+ * reach the application: they come back as `provider` parts, with their
+ * results, and the run goes on without polaris running anything.
+ */
+export interface ServerTools {
+	/**
+	 * Let the model run code in the provider's container. Implied by `skills`,
+	 * which need it.
+	 */
+	readonly codeExecution?: boolean;
+	/** Skills the provider loads into the container, at most 20. */
+	readonly skills?: readonly ServerSkill[];
+	/** MCP servers the provider connects to and calls itself. */
+	readonly mcpServers?: readonly ServerMcpServer[];
+	/**
+	 * The container to work in again: a previous response's `container.id`,
+	 * so the files it holds are still there. `run()` carries it from one step
+	 * to the next by itself.
+	 */
+	readonly container?: string;
+}
+
+/** A skill the provider runs, as it knows it. */
+export interface ServerSkill {
+	/** `anthropic` for the provider's own skills (`xlsx`, `pptx`…), `custom` for one uploaded to the account. */
+	readonly source: "anthropic" | "custom";
+	/** `xlsx`, or a custom skill's `skill_…` id. */
+	readonly id: string;
+	/** A version the provider names (`20251013`, `skver_…`). Default `latest`. */
+	readonly version?: string;
+}
+
+/** An MCP server the provider calls over the internet. */
+export interface ServerMcpServer {
+	/** Its name in the request: unique, and how the model's calls name it. */
+	readonly name: string;
+	/** Its `https://` endpoint (Streamable HTTP or SSE). */
+	readonly url: string;
+	/** Sent to the server as its OAuth bearer token. Redacted from logs and errors. */
+	readonly authorizationToken?: string;
+	/** Only these of its tools. Default: all of them. */
+	readonly tools?: readonly string[];
 }
 
 /**
@@ -190,6 +242,12 @@ export interface Usage {
 	readonly cacheReadTokens: number;
 	/** Input tokens written to the provider's prompt cache. */
 	readonly cacheWriteTokens: number;
+	/**
+	 * Requests to tools the provider ran itself, by tool, as it counts them:
+	 * `{ codeExecutionRequests: 2 }`. Absent when it reports none. Tokens those
+	 * tools read or wrote are in the counts above.
+	 */
+	readonly serverToolUse?: { readonly [counter: string]: number };
 }
 
 export interface ChatResponse {
@@ -217,6 +275,18 @@ export interface ChatResponse {
 	readonly usageUnknown?: boolean;
 	/** What the request cost, when the config has a price for the model. */
 	readonly cost?: Cost;
+	/**
+	 * The provider's container the reply ran code in, while it is kept: send
+	 * its id back as `server.container` to work on its files again.
+	 */
+	readonly container?: ServerContainer;
+}
+
+/** A provider's code execution container. */
+export interface ServerContainer {
+	readonly id: string;
+	/** When the provider drops it, as it reports it (ISO 8601). */
+	readonly expiresAt?: string;
 }
 
 /**
@@ -290,6 +360,8 @@ export interface DriverFeatures {
 	readonly tools: boolean;
 	readonly structuredOutput: boolean;
 	readonly images: boolean;
+	/** Takes a request's `server` tools. Default false. */
+	readonly serverTools?: boolean;
 }
 
 /**

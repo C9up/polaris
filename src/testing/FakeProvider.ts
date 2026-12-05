@@ -201,6 +201,7 @@ export class FakeProvider {
 				tools: true,
 				structuredOutput: true,
 				images: true,
+				serverTools: true,
 				...options.features,
 			},
 			defaults: {

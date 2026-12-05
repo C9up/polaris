@@ -13,6 +13,7 @@ import { addCost, type MeterConfig, openTicket, type Ticket } from "./meter.js";
 import { scrub } from "./redact.js";
 import { addUsage, isTokenCount, isUsage, NO_USAGE } from "./response.js";
 import type { SchemaOutput, StandardSchema } from "./schema.js";
+import { serverSecrets, serverToolsProblem } from "./server-tools.js";
 import {
 	ClientLeft,
 	encodeRunEvent,
@@ -222,7 +223,7 @@ export class PolarisClient {
 				prepared.call.signal,
 			);
 		} catch (error) {
-			const translated = this.#translate(error, prepared, options);
+			const translated = this.#translate(error, prepared, options, request);
 			await ticket.fail(translated, {
 				cancelled: options.signal?.aborted === true,
 				spent: false,
@@ -282,7 +283,7 @@ export class PolarisClient {
 			}
 			if (!finished) throw new E_POLARIS_STREAM_INCOMPLETE([driver.provider]);
 		} catch (error) {
-			const translated = this.#translate(error, prepared, options);
+			const translated = this.#translate(error, prepared, options, request);
 			settled = true;
 			await ticket.fail(translated, {
 				cancelled: options.signal?.aborted === true,
@@ -639,6 +640,18 @@ export class PolarisClient {
 		if (!features.images && sendsImages(request)) {
 			throw new E_POLARIS_UNSUPPORTED([provider, "images"]);
 		}
+		if (request.server !== undefined) {
+			if (features.serverTools !== true) {
+				throw new E_POLARIS_UNSUPPORTED([
+					provider,
+					"server-side tools (`server`: code execution, skills, MCP servers)",
+				]);
+			}
+			const problem = serverToolsProblem(request.server);
+			if (problem !== undefined) {
+				throw new E_POLARIS_INVALID_REQUEST([problem]);
+			}
+		}
 	}
 
 	#prepare(options: CallOptions, stop: AbortSignal | undefined): PreparedCall {
@@ -685,11 +698,16 @@ export class PolarisClient {
 		error: unknown,
 		prepared: PreparedCall,
 		options: CallOptions,
+		request?: ChatRequest,
 	): unknown {
 		if (options.signal?.aborted) return options.signal.reason;
 		if (prepared.deadline.aborted)
 			return new E_POLARIS_TIMEOUT([prepared.timeout]);
-		const secrets = [prepared.call.apiKey, ...(this.#driver.secrets ?? [])];
+		const secrets = [
+			prepared.call.apiKey,
+			...(this.#driver.secrets ?? []),
+			...serverSecrets(request?.server),
+		];
 		return scrub(
 			error,
 			this.#driver.provider,
@@ -723,7 +741,7 @@ function limitsOf(options: RunOptions): {
 
 /** What a run has said and spent so far. */
 class RunTally {
-	readonly #request: ChatRequest;
+	#request: ChatRequest;
 	/** The run's tools, which its handlers may add to. */
 	readonly tools: RunTools;
 	readonly #messages: Message[];
@@ -764,6 +782,15 @@ class RunTally {
 		this.#priced = this.#priced && response.cost !== undefined;
 		this.#usageUnknown ||= response.usageUnknown === true;
 		this.#messages.push(response.message);
+		// The next step works in the same container: the files the reply made
+		// are there, and a paused turn resumes where it was. Skills from the
+		// driver's config make one too, so it is carried with no `server` set.
+		if (response.container !== undefined) {
+			this.#request = {
+				...this.#request,
+				server: { ...this.#request.server, container: response.container.id },
+			};
+		}
 		if (response.stopReason === "pause") return "pause";
 		return response.stopReason === "tool_use" ? response.toolCalls : [];
 	}

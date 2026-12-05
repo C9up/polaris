@@ -703,6 +703,7 @@ pnpm add @anthropic-ai/sdk
 | `maxRetries` | How many times a rate-limited, overloaded or failed request is retried, following the API's `retry-after`. Default 2. All retries stay within the call's deadline. |
 | `fallbacks` | When the model declines a request, run it again on a fallback model: `'default'` lets the API choose, or name the models. Recommended on the current Opus, Sonnet and Fable models. |
 | `betas` | Extra `anthropic-beta` flags sent with every request. |
+| `server` | Server-side tools every request gets: see [Server-side tools](#server-side-tools-code-execution-skills-mcp-servers). |
 
 Fields polaris does not model go through `providerOptions.anthropic`, as they
 are written in the API:
@@ -724,6 +725,83 @@ the block Claude sent (`origin`), so a reply passed back in the next request
 reaches Claude exactly as Claude wrote it: Claude rejects a history whose
 reasoning was altered. Blocks with no neutral equivalent, such as the result
 of a server-side tool, come back as `provider` parts for the same reason.
+
+### Server-side tools: code execution, skills, MCP servers
+
+Claude can run some tools on Anthropic's side: code in a sandboxed container,
+the skills loaded into it, and MCP servers it connects to over the internet.
+Ask for them with the request's `server`, or with the provider's `server`
+option for every request:
+
+```ts
+const result = await polaris.run({
+  messages: [{ role: 'user', content: "Put last month's invoices in a spreadsheet." }],
+  tools: [listInvoices],
+  server: {
+    skills: [{ source: 'anthropic', id: 'xlsx' }],
+    mcpServers: [
+      { name: 'crm', url: 'https://mcp.example.com/sse', authorizationToken: env.get('CRM_TOKEN'), tools: ['find_client'] },
+    ],
+  },
+})
+```
+
+| `server` | What it does |
+|---|---|
+| `codeExecution` | Let Claude run code in a container. Implied by `skills`. |
+| `skills` | `{ source: 'anthropic' \| 'custom'; id: string; version?: string }[]`, at most 20: Anthropic's skills (`xlsx`, `pptx`, `docx`, `pdf`) or one uploaded to your account (`skill_…`). Default version `latest`. They are loaded into the container and bring the code execution tool. |
+| `mcpServers` | `{ name: string; url: string; authorizationToken?: string; tools?: string[] }[]`: `https://` servers speaking Streamable HTTP or SSE, each name unique. `tools` keeps only those; default all. Turns on the `mcp-client-2025-11-20` beta. |
+| `container` | The id of a container to work in again (`response.container.id`), so its files are still there. |
+
+A key the request's `server` sets replaces the same key of the provider's;
+`container` is per request only. polaris runs none of these calls: they come
+back as `provider` parts with their results, `toolCalls` holds only your own
+tools' calls, and `run()` sends the server's blocks back to Claude unchanged.
+A long turn the API pauses (`stopReason: 'pause'`) resumes by itself in
+`run()`, in the same container: `run()` carries `response.container.id` from
+one step to the next. Files the code writes are Files API ids inside the
+result blocks; download them with the SDK's Files API.
+
+Tokens the skills and the MCP results read and write are in `usage`, priced as
+usual. The server's tool calls are counted in `usage.serverToolUse`
+(`{ codeExecutionRequests: 2 }`), as the API counts them, and added up over a
+run. The container's time is not: Anthropic bills code execution per container
+hour (1,550 free hours a month per organization, then $0.05 an hour, 5 minutes
+at least; free alongside the current web search and web fetch tools), and the
+response does not report it, so `cost` and budgets leave it out. The Console's
+usage page shows it.
+
+The MCP token goes to Anthropic, which calls the server with it; polaris keeps
+it out of errors and of the exchange log (`[redacted]`). Only Claude takes
+`server`: another provider refuses the request with `E_POLARIS_UNSUPPORTED`
+before sending it.
+
+#### Server-side or client-side
+
+polaris runs skills and MCP servers itself too ([Skills](#skills),
+[MCP servers](#mcp-servers)). The server-side form is the better one when:
+
+- the skill has to run code and you have no sandbox to give it: building a
+  spreadsheet, a deck or a PDF, analysing a file in Python. Anthropic's
+  document skills come ready-made;
+- the MCP server is public over HTTPS and you only need its tools: Claude
+  calls it within its turn, with no step and no history sent again per call,
+  and your process holds no connection.
+
+The client-side form is the better one when:
+
+- the tools touch your application: its database, its services, the user's
+  session, anything behind your network;
+- the MCP server runs over stdio or on a private network, or you need its
+  resources and prompts;
+- your code has to check, approve, log or limit each call (`onToolError`,
+  `maxToolCalls`, budgets per scope);
+- the data or the token must not leave your infrastructure;
+- the same code has to work with another provider;
+- you need what each call costs: a client tool costs its tokens only, a server
+  container costs time polaris cannot see.
+
+The two mix: your tools and the server's go in the same request.
 
 ## OpenAI-compatible services
 
@@ -771,7 +849,7 @@ providers: {
 | `name` | The provider's name in responses and in `providerOptions`. Default `openai-compatible`. |
 | `embeddingModel` | The embedding model. Without it, the provider does not embed. |
 | `embeddingBatchSize` | Inputs per embedding request; a longer list is sent in batches, in order. Default 128. |
-| `features` | What the model supports: `{ tools, structuredOutput, images }`. Default: tools and structured output on, images off. |
+| `features` | What the model supports: `{ tools, structuredOutput, images }`. Default: tools and structured output on, images off. `serverTools` stays off: the API has no server-side tools to send. |
 | `maxTokens` | The output limit when a request sets none. Default 16 000. |
 | `maxTokensField` | `max_tokens` (default: Ollama, Workers AI) or `max_completion_tokens` (Infomaniak). |
 | `streamUsage` | Ask a stream for its token usage. Default true; turn it off for a service that rejects the field. |
@@ -1029,7 +1107,9 @@ export function myDriver(options: { apiKey: string }): PolarisDriver {
 ```
 
 Send every HTTP request through `call.fetch` with `call.signal`: that is how
-the deadline, the size limit and cancellation reach the network.
+the deadline, the size limit and cancellation reach the network. A driver that
+can send a request's `server` tools declares `serverTools: true` in its
+features; without it, polaris refuses such a request.
 
 ## Errors
 
