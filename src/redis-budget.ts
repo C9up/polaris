@@ -33,6 +33,7 @@ export interface RedisBudgetStoreOptions {
 }
 
 /** Spend is counted in billionths of the currency. */
+const DECIMALS = 9;
 const UNIT = "1000000000";
 const STEP = "0.000000001";
 
@@ -47,7 +48,9 @@ const STEP = "0.000000001";
  *
  * Amounts are rounded to nine decimals (half away from zero, so a release
  * cancels its reservation exactly), and a key counts exactly up to about nine
- * million units of the currency.
+ * million units of the currency. The store declares those nine decimals: a
+ * reservation rounds its estimate and the final cost to them once each, so a
+ * request leaves exactly its rounded cost in the key.
  */
 export function redisBudgetStore(
 	client: RedisBudgetClient | (() => RedisBudgetClient),
@@ -55,6 +58,7 @@ export function redisBudgetStore(
 ): BudgetStore {
 	const prefix = options.prefix ?? "polaris:budget:";
 	return {
+		decimals: DECIMALS,
 		async add(key, amount, expiresAt) {
 			const name = prefix + key;
 			const increment = decimal(amount).times(UNIT).toFixed(0, "half-up");

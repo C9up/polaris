@@ -4,6 +4,8 @@
  * server in `redis-budget.live.test.ts`.
  */
 import { describe, expect, it } from "vitest";
+import { reserve } from "../src/budget.js";
+import { errors } from "../src/index.js";
 import {
 	type RedisBudgetClient,
 	type RedisBudgetTransaction,
@@ -103,6 +105,88 @@ describe("redisBudgetStore", () => {
 		const { client } = scripted(() => reply);
 		await expect(redisBudgetStore(client).add("s", "1")).rejects.toThrow(
 			message,
+		);
+	});
+});
+
+/** A client that adds like Redis: one integer total per key. */
+function counting(): {
+	client: RedisBudgetClient;
+	totals: Map<string, number>;
+} {
+	const totals = new Map<string, number>();
+	return {
+		totals,
+		client: {
+			multi() {
+				let added: [string, number] | undefined;
+				const transaction: RedisBudgetTransaction = {
+					incrby(key, increment) {
+						added = [key, Number(increment)];
+						return transaction;
+					},
+					pexpireat() {
+						return transaction;
+					},
+					async exec() {
+						if (added === undefined) return [];
+						const [key, increment] = added;
+						const total = (totals.get(key) ?? 0) + increment;
+						totals.set(key, total);
+						return [[null, total]];
+					},
+				};
+				return transaction;
+			},
+		},
+	};
+}
+
+describe("a reservation settled on the Redis store", () => {
+	it.each([
+		// estimate, final cost, what the key must hold (billionths)
+		["0.0000000011", "0.0000000006", 1],
+		["0.0000000024", "0.0000000016", 2],
+		["0.0000000015", "0.0000000025", 3],
+		["0.0000000004", "0.0000000005", 1],
+		["0.25", "0.1000000005", 100_000_001],
+	])(
+		"leaves exactly its cost rounded once (estimate %s, cost %s)",
+		async (estimate, cost, expected) => {
+			const { client, totals } = counting();
+			const store = redisBudgetStore(client);
+			const reservation = await reserve(store, "user:1", "1", estimate);
+			await reservation.settle(cost);
+			expect(totals.get("polaris:budget:user:1")).toBe(expected);
+		},
+	);
+
+	it("does not drift below the costs over many requests", async () => {
+		const { client, totals } = counting();
+		const store = redisBudgetStore(client);
+		for (let i = 0; i < 1000; i++) {
+			const reservation = await reserve(store, "user:1", "1", "0.0000000011");
+			await reservation.settle("0.0000000006");
+		}
+		expect(totals.get("polaris:budget:user:1")).toBe(1000);
+	});
+
+	it("takes the whole reservation back on release and on refusal", async () => {
+		const { client, totals } = counting();
+		const store = redisBudgetStore(client);
+		const reservation = await reserve(store, "user:1", "1", "0.0000000015");
+		await reservation.release();
+		expect(totals.get("polaris:budget:user:1")).toBe(0);
+		await expect(
+			reserve(store, "user:1", "0.000000001", "0.0000000015"),
+		).rejects.toBeInstanceOf(errors.E_POLARIS_BUDGET_EXCEEDED);
+		expect(totals.get("polaris:budget:user:1")).toBe(0);
+	});
+
+	it("refuses a store that declares an impossible number of decimals", async () => {
+		const store = { decimals: 1.5, add: async () => "0" };
+		await expect(reserve(store, "user:1", "1", "0.1")).rejects.toBeInstanceOf(
+			errors.E_POLARIS_INVALID_CONFIG,
 		);
 	});
 });

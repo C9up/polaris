@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { QuasarManager } from "@c9up/quasar";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import type { BudgetStore } from "../src/budget.js";
+import { type BudgetStore, reserve } from "../src/budget.js";
 import { errors } from "../src/index.js";
 import { Polaris } from "../src/Polaris.js";
 import { redisBudgetStore } from "../src/redis-budget.js";
@@ -144,6 +144,15 @@ describe.skipIf(!live)("redisBudgetStore on a live Redis", () => {
 		expect(key).toBeDefined();
 		const spent = Number(await first.connection().get(key ?? "")) / 1e9;
 		expect(spent).toBeCloseTo(answered * 0.01, 9);
+	});
+
+	it("leaves a settled request's cost rounded once in the key", async () => {
+		const store = redisBudgetStore(first.connection(), { prefix });
+		for (let i = 0; i < 10; i++) {
+			const reservation = await reserve(store, "rounding", "1", "0.0000000011");
+			await reservation.settle("0.0000000006");
+		}
+		expect(await first.connection().get(`${prefix}rounding`)).toBe("10");
 	});
 
 	it("sets a period's expiry on its key", async () => {

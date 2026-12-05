@@ -10,8 +10,12 @@
  * the same moment from passing the limit together.
  */
 
+import { decimal } from "@c9up/atom";
 import { add, exceeds, isZero, subtract } from "./cost.js";
-import { E_POLARIS_BUDGET_EXCEEDED } from "./errors.js";
+import {
+	E_POLARIS_BUDGET_EXCEEDED,
+	E_POLARIS_INVALID_CONFIG,
+} from "./errors.js";
 
 /**
  * Where spend is kept. `add` must be atomic (a Redis `INCRBY`, an SQL
@@ -26,6 +30,16 @@ export interface BudgetStore {
 	 * it for ever counts right, but grows with every period.
 	 */
 	add(key: string, amount: string, expiresAt?: number): Promise<string>;
+	/**
+	 * The decimals the store keeps, when it rounds what it adds (the Redis
+	 * store keeps 9). A reservation then rounds its estimate and the final
+	 * cost once each, half up, and moves the spend by their difference: what
+	 * a request leaves in the store is its cost rounded once, whatever its
+	 * estimate was. Rounding the estimate and the correction separately would
+	 * not add up, and could undercount the spend. Leave it out for a store
+	 * that keeps every decimal.
+	 */
+	readonly decimals?: number;
 }
 
 /** How long spend counts before it starts again at zero, in UTC. */
@@ -143,14 +157,16 @@ export async function reserve(
 	period?: BudgetPeriod,
 ): Promise<Reservation> {
 	if (limit === undefined) return NOTHING;
+	const round = rounding(store.decimals);
+	const reserved = round(estimate);
 	const { key, expiresAt } = periodKey(scope, period);
 	const move = (amount: string) =>
 		expiresAt === undefined
 			? store.add(key, amount)
 			: store.add(key, amount, expiresAt);
-	const total = await move(estimate);
+	const total = await move(reserved);
 	if (exceeds(total, limit)) {
-		await move(negate(estimate));
+		await move(negate(reserved));
 		throw new E_POLARIS_BUDGET_EXCEEDED([scope, limit]);
 	}
 	let open = true;
@@ -158,15 +174,26 @@ export async function reserve(
 		async settle(cost) {
 			if (!open) return;
 			open = false;
-			const difference = subtract(cost, estimate);
+			const difference = subtract(round(cost), reserved);
 			if (!isZero(difference)) await move(difference);
 		},
 		async release() {
 			if (!open) return;
 			open = false;
-			await move(negate(estimate));
+			await move(negate(reserved));
 		},
 	};
+}
+
+/** Round an amount to the decimals a store keeps, or leave it as it is. */
+function rounding(decimals: number | undefined): (amount: string) => string {
+	if (decimals === undefined) return (amount) => amount;
+	if (!Number.isSafeInteger(decimals) || decimals < 0) {
+		throw new E_POLARIS_INVALID_CONFIG([
+			"budget.store.decimals must be a non-negative integer",
+		]);
+	}
+	return (amount) => decimal(amount).toFixed(decimals, "half-up");
 }
 
 function negate(amount: string): string {
