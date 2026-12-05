@@ -10,6 +10,7 @@
  */
 
 import type { BudgetConfig } from "./budget.js";
+import type { CatalogConfig } from "./catalog/discover.js";
 import type { Cost, Pricing } from "./cost.js";
 import type { ExchangeLog } from "./log.js";
 
@@ -341,6 +342,11 @@ export interface PolarisConfig<
 	/** The provider `use()` returns when given no name. */
 	readonly default?: keyof KnownProviders & string;
 	readonly providers: KnownProviders;
+	/**
+	 * Where `PolarisProvider` and `ream polaris:index` find the application's
+	 * tools and skills (see `@c9up/polaris/catalog`). `false`: none.
+	 */
+	readonly catalog?: CatalogConfig | false;
 }
 
 /**

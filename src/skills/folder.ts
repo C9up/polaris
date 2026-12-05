@@ -7,10 +7,11 @@
 
 import type { Dirent } from "node:fs";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { E_POLARIS_INVALID_SKILL } from "../errors.js";
-import { isTool, type PolarisTool } from "../tools.js";
+import { importToolModule, isToolModuleFile } from "../tool-modules.js";
+import type { PolarisTool } from "../tools.js";
 import { parseSkillDocument } from "./frontmatter.js";
 import {
 	MAX_SKILL_BYTES,
@@ -24,7 +25,6 @@ import {
 /** The most files of a skill listed to the model. */
 export const MAX_SKILL_FILES = 500;
 const MAX_DEPTH = 8;
-const TOOL_MODULE = new Set([".js", ".mjs", ".ts", ".mts"]);
 
 export interface ReadSkillOptions {
 	/**
@@ -136,37 +136,12 @@ async function toolModules(
 	}
 	const tools: PolarisTool[] = [];
 	for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-		const file = entry.name;
-		if (
-			!entry.isFile() ||
-			!TOOL_MODULE.has(extname(file)) ||
-			/^[._]/.test(file) ||
-			/\.d\.[mc]?ts$|\.(test|spec)\.[mc]?[jt]s$/.test(file)
-		) {
-			continue;
-		}
-		const url = pathToFileURL(join(folder, file)).href;
-		let exported: unknown;
-		try {
-			const module: unknown = await import(url);
-			exported =
-				typeof module === "object" && module !== null
-					? (Reflect.get(module, "default") ?? Reflect.get(module, "tools"))
-					: undefined;
-			if (typeof exported === "function" && !isTool(exported))
-				exported = await exported();
-		} catch (error) {
-			return fail(
-				`tools/${file} failed to load: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
-		const list: unknown[] = Array.isArray(exported) ? exported : [exported];
-		if (list.length === 0 || !list.every(isTool)) {
-			return fail(
-				`tools/${file} must export a tool, a list of tools, or a function returning one, as \`default\` or \`tools\``,
-			);
-		}
-		tools.push(...list);
+		if (!entry.isFile() || !isToolModuleFile(entry.name)) continue;
+		const found = await importToolModule(
+			pathToFileURL(join(folder, entry.name)).href,
+		);
+		if (typeof found === "string") return fail(`tools/${entry.name} ${found}`);
+		tools.push(...found);
 	}
 	return tools;
 }

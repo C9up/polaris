@@ -190,3 +190,13 @@ export const E_POLARIS_INVALID_SKILL = createError<[string, string]>(
 	"[polaris] the skill at '%s' cannot be used: %s",
 	"E_POLARIS_INVALID_SKILL",
 );
+
+/**
+ * The application's tool and skill catalog cannot be built or used: a tool
+ * module that exports no tools, one name in two files, a manifest that is
+ * missing, unreadable or out of date.
+ */
+export const E_POLARIS_INVALID_CATALOG = createError<[string]>(
+	"[polaris] the tool catalog cannot be used: %s",
+	"E_POLARIS_INVALID_CATALOG",
+);

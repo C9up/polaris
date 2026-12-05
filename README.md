@@ -580,6 +580,79 @@ const vat = defineSkill({
   change, so the cached prompt prefix holds (see
   [Tools added during a run](#tools-added-during-a-run)).
 
+## Tools and skills in folders
+
+An application's tools and skills live in folders polaris finds by itself:
+`app/tools/` and `resources/skills/` by default, or wherever `config/polaris.ts`
+says, a module's own folders included:
+
+```ts
+const polarisConfig = defineConfig({
+  providers: { /* ... */ },
+  catalog: {
+    tools: ['app/tools', 'app/modules/*/tools', 'app/modules/*/http/*_tool.ts'],
+    skills: ['app/modules/*/skills'],
+    manifest: 'polaris.json', // the default
+  },
+})
+```
+
+Each entry is a glob pattern, relative to the application's root: no absolute
+path, no `..`. A folder it matches gives its tool modules (the rules of a
+skill's `tools/` apply: `_shared.ts`, a `.d.ts` and a test are not tool
+modules); a file it matches is one. A folder that holds other code as well,
+such as a module's `infrastructure/`, is named by its tool files:
+`app/modules/*/infrastructure/*_tool.ts`. For skills, a folder that holds a
+`SKILL.md` is a skill, and so is each sub-folder of a matched folder that
+holds one. Two tools, or two skills, under one name are refused, and the error
+names both files.
+
+`ream polaris:index` imports each module once and lists every tool and skill,
+name and description, in `polaris.json`. Run it after adding or renaming one,
+and in the build; list the manifest in `metaFiles` of `reamrc.ts` so the build
+copies it. At boot, `PolarisProvider` reads it (an absent manifest is an empty
+catalog), binds it as `polaris.catalog` and publishes it:
+
+```ts
+import catalog from '@c9up/polaris/services/catalog'
+
+await polaris.run({
+  messages,
+  tools: await catalog.tools(['canton_rate', 'open_checklist']),
+})
+
+const skills = useSkills(await catalog.skills(['payroll']))
+```
+
+`catalog.tools(names)` imports only the modules that export those tools, once;
+without names, all of them. `catalog.skills(names, options)` reads those skill
+folders, which must ship with the application. `catalog.toolList` and
+`catalog.skillList` give what the manifest lists, without importing anything.
+A name the manifest does not list, or a module that no longer exports its
+tool, raises `E_POLARIS_INVALID_CATALOG`, which says to run
+`ream polaris:index`. In a built application, a module listed as `.ts` is
+imported from its `.js`. `catalog: false` reads no manifest.
+
+The commands come with the package, registered once in `reamrc.ts`:
+
+```ts
+commands: [() => import('@c9up/polaris/commands')]
+```
+
+```sh
+ream polaris:index
+ream make:tool canton_rate                     # app/tools/canton_rate.ts
+ream make:tool open_checklist --module checklists
+                                               # app/modules/checklists/tools/open_checklist.ts
+ream make:skill payroll --module hr            # app/modules/hr/skills/payroll/SKILL.md
+```
+
+`make:tool` and `make:skill` write in the first pattern that fits: with
+`--module`, the first whose folder has a `*`, which the module replaces;
+without, the first with none. A file pattern like `http/*_tool.ts` names the
+file. `--dry-run` shows the path and the content and writes nothing;
+`--force` overwrites a file that exists, which is otherwise left alone.
+
 ## Structured output
 
 `extract()` asks for one JSON value that matches a schema, and returns it typed
@@ -983,10 +1056,11 @@ the deadline, the size limit and cancellation reach the network.
 | `E_POLARIS_PROVIDER_UNREACHABLE` | The provider could not be reached. HTTP status 502. |
 | `E_POLARIS_PROVIDER_FAILED` | A provider error mentioned the call's key; the key is removed. |
 | `E_POLARIS_INVALID_SKILL` | A skill folder has no `SKILL.md`, a frontmatter without `name` or `description`, a value out of bounds, or a tool module that exports no tools. |
+| `E_POLARIS_INVALID_CATALOG` | A catalog pattern leaves the application, two tools or skills share a name, a module exports no tool, `polaris.json` is not a manifest, or a run asks for a name it does not list. |
 | `E_POLARIS_MCP` | An MCP server could not be started or reached, refused a request, broke the protocol or ran past `timeout`. HTTP status 502. |
 | `E_POLARIS_FAKE_NO_REPLY` | The test fake was asked for a reply it was not given. |
 | `E_POLARIS_ASSERTION_FAILED` | An assertion of the test fake does not hold. |
-| `E_POLARIS_NOT_BOOTED` | `services/main` was used before the provider booted. |
+| `E_POLARIS_NOT_BOOTED` | `services/main` or `services/catalog` was used before the provider booted. |
 
 ## License
 
