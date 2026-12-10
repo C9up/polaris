@@ -148,7 +148,7 @@ export interface ClientOptions {
 
 /** `setTimeout`'s ceiling: a longer delay fires at once. */
 export const MAX_TIMEOUT = 2_147_483_647;
-/** Shorter than this, a string is not a key, and redacting it would garble every message. */
+/** The shortest per-call `apiKey` accepted. */
 const MIN_KEY_LENGTH = 8;
 
 /** Whether `value` is a usable deadline in ms. */
@@ -703,19 +703,13 @@ export class PolarisClient {
 		if (options.signal?.aborted) return options.signal.reason;
 		if (prepared.deadline.aborted)
 			return new E_POLARIS_TIMEOUT([prepared.timeout]);
-		const secrets = [
+		// Every declared secret, however short: a header value has no minimum
+		// length, and a garbled message costs less than a leaked credential.
+		return scrub(error, this.#driver.provider, [
 			prepared.call.apiKey,
 			...(this.#driver.secrets ?? []),
 			...serverSecrets(request?.server),
-		];
-		return scrub(
-			error,
-			this.#driver.provider,
-			// Shorter than a key, a value (a header's `1`) would garble every message.
-			secrets.filter(
-				(secret) => secret !== undefined && secret.length >= MIN_KEY_LENGTH,
-			),
-		);
+		]);
 	}
 }
 

@@ -863,6 +863,19 @@ describe("OpenAI-compatible errors and retries", () => {
 		expect(everything).not.toContain(secret);
 		expect(everything).toContain("[redacted]");
 	});
+
+	it("keeps a credential header shorter than a key out of the error", async () => {
+		const error = await rejection(
+			provider(echoing, { headers: { "api-key": "k9" } }).chat(ask()),
+		);
+		expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+		const everything =
+			JSON.stringify(error) +
+			String(error) +
+			Reflect.get(Object(error), "stack");
+		expect(everything).not.toContain("k9");
+		expect(everything).toContain("Invalid key: Bearer [redacted] [redacted]");
+	});
 });
 
 describe("OpenAI-compatible embeddings", () => {

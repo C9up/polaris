@@ -5,10 +5,29 @@ const REDACTED = "[redacted]";
 const MAX_VISITS = 2_000;
 const MAX_DEPTH = 8;
 
-/** Replace every occurrence of each secret in `text`. */
+/**
+ * Replace every occurrence of each secret in `text`. Each run of characters
+ * that any secret covers becomes one marker, read from the original text: a
+ * short secret (a header's `1`) that overlaps a longer one cannot leave part
+ * of it in clear, and no secret cuts into a marker already written.
+ */
 export function redact(text: string, secrets: readonly string[]): string {
-	let out = text;
-	for (const secret of secrets) out = out.split(secret).join(REDACTED);
+	const covered = new Array<boolean>(text.length).fill(false);
+	for (const secret of secrets) {
+		if (secret === "") continue;
+		for (
+			let at = text.indexOf(secret);
+			at !== -1;
+			at = text.indexOf(secret, at + 1)
+		) {
+			covered.fill(true, at, at + secret.length);
+		}
+	}
+	let out = "";
+	for (let i = 0; i < text.length; i += 1) {
+		if (!covered[i]) out += text[i];
+		else if (i === 0 || !covered[i - 1]) out += REDACTED;
+	}
 	return out;
 }
 
