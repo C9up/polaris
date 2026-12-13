@@ -68,6 +68,18 @@ export function asRequested(value: unknown): unknown {
 	return value;
 }
 
+/**
+ * Everything a logger or an error report could show of `error`: its message,
+ * its stack and its JSON serialization.
+ */
+export function exposed(error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	const stack: unknown = Reflect.get(Object(error), "stack");
+	return [message, String(error), String(stack), JSON.stringify(error)].join(
+		"\n",
+	);
+}
+
 /** The error a promise rejects with. Fails the test when it resolves. */
 export async function rejection(promise: Promise<unknown>): Promise<unknown> {
 	try {

@@ -11,7 +11,7 @@ import type { AnthropicConfig } from "../src/providers.js";
 import { providers } from "../src/providers.js";
 import { defineTool } from "../src/tools.js";
 import type { ChatRequest, StreamEvent, Transport } from "../src/types.js";
-import { ask, rejection } from "./helpers.js";
+import { ask, exposed, rejection } from "./helpers.js";
 
 const MODEL = "claude-test-model";
 const KEY = "sk-ant-config-key-0001";
@@ -935,6 +935,62 @@ describe("Anthropic errors and retries", () => {
 				String(fromEnv) +
 				Reflect.get(Object(fromEnv), "stack");
 			expect(everything).not.toContain("sk-ant-from-env-0003");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	/** An API that copies the credentials it received into its error. */
+	function echoing(during?: () => void): Transport {
+		return async (_input, init) => {
+			during?.();
+			const headers = new Headers(init?.headers);
+			const received = `${headers.get("x-api-key")} ${headers.get("authorization")}`;
+			return json(
+				{
+					type: "error",
+					error: {
+						type: "authentication_error",
+						message: `invalid credentials: ${received}`,
+					},
+				},
+				401,
+			)();
+		};
+	}
+
+	it("keeps the environment key the call was sent with out of the error, though it changes during the call", async () => {
+		vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-rotated-from-0005");
+		try {
+			const error = await rejection(
+				claude(
+					echoing(() => {
+						vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-rotated-to-0006");
+					}),
+					{ maxRetries: 0, apiKey: undefined },
+				).chat(ask()),
+			);
+			expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+			const shown = exposed(error);
+			expect(shown).not.toContain("sk-ant-rotated-from-0005");
+			expect(shown).toContain("invalid credentials: ");
+			expect(shown).toContain("[redacted]");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("keeps an environment token given with surrounding spaces out of the error, as it is sent", async () => {
+		vi.stubEnv("ANTHROPIC_API_KEY", "");
+		vi.stubEnv("ANTHROPIC_AUTH_TOKEN", " tok-ant-spaced-0007\t");
+		try {
+			const error = await rejection(
+				claude(echoing(), { maxRetries: 0, apiKey: undefined }).chat(ask()),
+			);
+			expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+			const shown = exposed(error);
+			expect(shown).not.toContain("tok-ant-spaced-0007");
+			expect(shown).toContain("invalid credentials: null Bearer [redacted]");
 		} finally {
 			vi.unstubAllEnvs();
 		}

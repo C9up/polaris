@@ -10,7 +10,7 @@ import { Polaris } from "../src/Polaris.js";
 import { type OpenAICompatibleConfig, providers } from "../src/providers.js";
 import { defineTool } from "../src/tools.js";
 import type { ChatRequest, StreamEvent, Transport } from "../src/types.js";
-import { ask, rejection } from "./helpers.js";
+import { ask, exposed, rejection } from "./helpers.js";
 
 interface Sent {
 	readonly url: string;
@@ -875,6 +875,57 @@ describe("OpenAI-compatible errors and retries", () => {
 			Reflect.get(Object(error), "stack");
 		expect(everything).not.toContain("k9");
 		expect(everything).toContain("Invalid key: Bearer [redacted] [redacted]");
+	});
+
+	it("keeps a key and a header given with surrounding spaces out of the error, as Fetch sends them", async () => {
+		const error = await rejection(
+			provider(echoing, {
+				apiKey: " sk-spaced-key-0001\t",
+				headers: { "api-key": "\t AZURE-SPACED-0001 " },
+			}).chat(ask()),
+		);
+		expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+		const shown = exposed(error);
+		expect(shown).not.toContain("sk-spaced-key-0001");
+		expect(shown).not.toContain("AZURE-SPACED-0001");
+		expect(shown).toContain("Invalid key: Bearer [redacted] [redacted]");
+	});
+
+	it("sends and scrubs the credentials it was built with, though the config changes after", async () => {
+		const headers: Record<string, string> = { "api-key": "AZURE-BEFORE-0001" };
+		const config = { apiKey: "sk-before-key-0001", headers };
+		const llm = provider(echoing, config);
+		await rejection(llm.chat(ask()));
+		headers["api-key"] = "AZURE-AFTER-0002";
+		config.apiKey = "sk-after-key-0002";
+
+		const error = await rejection(llm.chat(ask()));
+		expect(error).toBeInstanceOf(errors.E_POLARIS_PROVIDER_FAILED);
+		const shown = exposed(error);
+		for (const secret of [
+			"AZURE-BEFORE-0001",
+			"sk-before-key-0001",
+			"AZURE-AFTER-0002",
+			"sk-after-key-0002",
+		]) {
+			expect(shown).not.toContain(secret);
+		}
+		expect(shown).toContain("Invalid key: Bearer [redacted] [redacted]");
+	});
+
+	it("takes the key out of a text error before cutting it short", async () => {
+		// The key starts 5 characters before the 300 the detail keeps.
+		const cut: Transport = async (_input, init) => {
+			const received = new Headers(init?.headers).get("authorization");
+			return new Response(`${"!".repeat(288)}${received} is not valid`, {
+				status: 401,
+			});
+		};
+		const error = await rejection(provider(cut).chat(ask()));
+		expect(error).toBeInstanceOf(errors.E_POLARIS_AUTHENTICATION);
+		const shown = exposed(error);
+		expect(shown).not.toContain("sk-co");
+		expect(shown).toContain("!Bearer [reda");
 	});
 });
 

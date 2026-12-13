@@ -19,7 +19,7 @@ import {
 import { MAX_TIMEOUT } from "../PolarisClient.js";
 
 import { createResponse } from "../response.js";
-import { serverToolsProblem } from "../server-tools.js";
+import { serverSecrets, serverToolsProblem } from "../server-tools.js";
 import type {
 	AssistantPart,
 	ChatRequest,
@@ -149,22 +149,6 @@ class AnthropicDriver implements PolarisDriver {
 	readonly defaults: DriverDefaults;
 	readonly #config: AnthropicConfig;
 
-	/**
-	 * The configured key, and the credentials the SDK reads from the
-	 * environment when there is none, read when an error is scrubbed.
-	 */
-	get secrets(): readonly string[] {
-		const env = typeof process === "undefined" ? undefined : process.env;
-		return [
-			this.#config.apiKey,
-			env?.ANTHROPIC_API_KEY,
-			env?.ANTHROPIC_AUTH_TOKEN,
-			...(this.#config.server?.mcpServers ?? []).map(
-				(mcp) => mcp.authorizationToken,
-			),
-		].filter((secret): secret is string => typeof secret === "string");
-	}
-
 	constructor(config: AnthropicConfig) {
 		if (typeof config.model !== "string" || config.model.trim() === "") {
 			throw new E_POLARIS_INVALID_CONFIG([
@@ -204,7 +188,7 @@ class AnthropicDriver implements PolarisDriver {
 		const client = this.#client(sdk, call);
 		try {
 			const message = await client.beta.messages.create(
-				{ ...this.#params(request, false, strictSchema), stream: false },
+				{ ...this.#params(request, false, strictSchema, call), stream: false },
 				{ signal: call.signal },
 			);
 			return toResponse(message);
@@ -220,7 +204,7 @@ class AnthropicDriver implements PolarisDriver {
 		const { Anthropic: sdk, strictSchema } = await loadSdk();
 		const client = this.#client(sdk, call);
 		const stream = client.beta.messages.stream(
-			this.#params(request, true, strictSchema),
+			this.#params(request, true, strictSchema, call),
 			{
 				signal: call.signal,
 			},
@@ -253,26 +237,45 @@ class AnthropicDriver implements PolarisDriver {
 		}
 	}
 
-	/** One client per call: the call's own key and its bounded `fetch`. */
+	/**
+	 * One client per call: the call's own key and its bounded `fetch`. The
+	 * credentials it holds (the configured key, or what the SDK read from the
+	 * environment as it was built) and the ones each request carries are
+	 * declared for this call, so an error is scrubbed of what was used, even
+	 * if the environment changes before it comes back.
+	 */
 	#client(sdk: Sdk, call: DriverCall): Anthropic {
-		return new sdk({
+		const client = new sdk({
 			apiKey: call.apiKey ?? this.#config.apiKey,
 			baseURL: this.#config.baseURL,
-			fetch: call.fetch,
+			fetch: (input, init) => {
+				declareCredentials(call, init?.headers);
+				return call.fetch(input, init);
+			},
 			maxRetries: this.#config.maxRetries ?? 2,
 			// polaris enforces the call's deadline through its signal. Set
 			// explicitly so the SDK does not refuse a long non-streamed request
 			// on a timeout of its own.
 			timeout: MAX_TIMEOUT,
 		});
+		for (const secret of [client.apiKey, client.authToken]) {
+			if (secret !== null) call.declareSecret(secret);
+		}
+		return client;
 	}
 
 	#params(
 		request: ChatRequest,
 		streaming: boolean,
 		strictSchema: Loaded["strictSchema"],
+		call: DriverCall,
 	): Params {
 		const config = this.#config;
+		// The configured MCP tokens this request carries (the request's own
+		// are polaris's to scrub).
+		for (const secret of serverSecrets(config.server)) {
+			call.declareSecret(secret);
+		}
 		const extra = providerOptions(request);
 		const server = serverParams(config.server, request);
 		const betas = [
@@ -684,6 +687,23 @@ function toPolarisError(sdk: Sdk, error: unknown): unknown {
 		return errorForStatus(PROVIDER, error.status ?? 0, detail, error);
 	}
 	return error;
+}
+
+/**
+ * Declares the credentials a request carries, as Fetch sends them: the
+ * `x-api-key`, and the token of an `Authorization: Bearer`.
+ */
+function declareCredentials(
+	call: DriverCall,
+	init: HeadersInit | undefined,
+): void {
+	const headers = new Headers(init);
+	const key = headers.get("x-api-key");
+	if (key !== null) call.declareSecret(key);
+	const authorization = headers.get("authorization");
+	if (authorization !== null) {
+		call.declareSecret(authorization.replace(/^Bearer[\t ]+/i, ""));
+	}
 }
 
 function findCause<T>(

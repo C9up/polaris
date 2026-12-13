@@ -15,6 +15,7 @@ import {
 	E_POLARIS_PROVIDER_UNREACHABLE,
 	E_POLARIS_STREAM_INCOMPLETE,
 } from "../errors.js";
+import { redact } from "../redact.js";
 import {
 	createResponse,
 	isTokenCount,
@@ -147,7 +148,10 @@ class OpenAICompatibleDriver implements PolarisDriver {
 	readonly provider: string;
 	readonly features: DriverFeatures;
 	readonly defaults: DriverDefaults;
-	/** The configured key and every header value: an `api-key`, a gateway token... */
+	/**
+	 * The configured key and every header value (an `api-key`, a gateway
+	 * token...), as they are sent.
+	 */
 	readonly secrets: readonly string[];
 	readonly embed?: (
 		request: EmbedRequest,
@@ -155,6 +159,10 @@ class OpenAICompatibleDriver implements PolarisDriver {
 	) => Promise<EmbedResponse>;
 	readonly #config: OpenAICompatibleConfig;
 	readonly #base: string;
+	/** The configured key, read once and trimmed as Fetch sends it. */
+	readonly #apiKey: string | undefined;
+	/** The configured headers, read once, with their values as Fetch sends them. */
+	readonly #headers: Readonly<Record<string, string>>;
 
 	constructor(config: OpenAICompatibleConfig) {
 		const base = typeof config.baseURL === "string" ? config.baseURL : "";
@@ -206,9 +214,19 @@ class OpenAICompatibleDriver implements PolarisDriver {
 			maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
 			streamMaxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
 		};
+		// Read once: what a request sends and what an error is scrubbed of
+		// cannot drift apart if the config object changes after.
+		this.#apiKey =
+			config.apiKey !== undefined ? sentValue(config.apiKey) : undefined;
+		this.#headers = Object.fromEntries(
+			Object.entries(config.headers ?? {}).map(([name, value]) => [
+				name,
+				sentValue(value),
+			]),
+		);
 		this.secrets = [
-			...(config.apiKey !== undefined ? [config.apiKey] : []),
-			...Object.values(config.headers ?? {}),
+			...(this.#apiKey !== undefined ? [this.#apiKey] : []),
+			...Object.values(this.#headers),
 		];
 		const embeddingModel = config.embeddingModel;
 		if (embeddingModel !== undefined) {
@@ -489,9 +507,9 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		call: DriverCall,
 	): Promise<Response> {
 		const config = this.#config;
-		const apiKey = call.apiKey ?? config.apiKey;
+		const apiKey = call.apiKey ?? this.#apiKey;
 		const headers: Record<string, string> = {
-			...config.headers,
+			...this.#headers,
 			"content-type": "application/json",
 			accept: "application/json",
 			...(apiKey !== undefined ? { authorization: `Bearer ${apiKey}` } : {}),
@@ -530,11 +548,19 @@ class OpenAICompatibleDriver implements PolarisDriver {
 				await sleep(backoff(attempt, response.headers), call.signal);
 				continue;
 			}
-			throw await this.#failure(response);
+			throw await this.#failure(response, [call.apiKey, ...this.secrets]);
 		}
 	}
 
-	async #failure(response: Response): Promise<Error> {
+	/**
+	 * The error for a failed response. A body that is not JSON is cut short, so
+	 * the credentials sent are taken out of it first: cut, a key that ends past
+	 * the cut would no longer match and its first characters would stay.
+	 */
+	async #failure(
+		response: Response,
+		secrets: readonly (string | undefined)[],
+	): Promise<Error> {
 		const text = await response.text().catch(() => "");
 		let message: string | undefined;
 		try {
@@ -543,7 +569,13 @@ class OpenAICompatibleDriver implements PolarisDriver {
 		} catch {
 			message = undefined;
 		}
-		const detail = message ?? (text.slice(0, 300) || `HTTP ${response.status}`);
+		const detail =
+			message ??
+			(redact(
+				text,
+				secrets.filter((secret): secret is string => secret !== undefined),
+			).slice(0, 300) ||
+				`HTTP ${response.status}`);
 		const id = response.headers.get("x-request-id");
 		return errorForStatus(
 			this.provider,
@@ -904,4 +936,12 @@ function first(value: unknown): Record<string, unknown> | undefined {
 
 function isCount(value: number): boolean {
 	return Number.isInteger(value) && value > 0;
+}
+
+/**
+ * A header value as Fetch sends it: without leading or trailing HTTP
+ * whitespace (tab, line feed, carriage return, space).
+ */
+function sentValue(value: string): string {
+	return value.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
 }

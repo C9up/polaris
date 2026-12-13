@@ -163,6 +163,8 @@ export function isTimeout(value: unknown): value is number {
 
 interface PreparedCall {
 	readonly call: DriverCall;
+	/** What the driver declared it sent for this call (`declareSecret`). */
+	readonly secrets: ReadonlySet<string>;
 	readonly deadline: AbortSignal;
 	readonly timeout: number;
 }
@@ -677,12 +679,17 @@ export class PolarisClient {
 		if (options.signal) signals.push(options.signal);
 		if (stop) signals.push(stop);
 		const signal = AbortSignal.any(signals);
+		const secrets = new Set<string>();
 		return {
 			deadline,
 			timeout,
+			secrets,
 			call: {
 				signal,
 				apiKey,
+				declareSecret: (secret) => {
+					if (typeof secret === "string" && secret !== "") secrets.add(secret);
+				},
 				fetch: boundFetch(
 					this.#options.fetch,
 					signal,
@@ -708,6 +715,7 @@ export class PolarisClient {
 		return scrub(error, this.#driver.provider, [
 			prepared.call.apiKey,
 			...(this.#driver.secrets ?? []),
+			...prepared.secrets,
 			...serverSecrets(request?.server),
 		]);
 	}

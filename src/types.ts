@@ -345,6 +345,13 @@ export interface DriverCall {
 	 * configured one. polaris keeps it out of the errors it raises.
 	 */
 	readonly apiKey: string | undefined;
+	/**
+	 * Declares a credential this call sends, as it goes out: a key read from
+	 * the environment when the call starts, a header value once Fetch has
+	 * trimmed it. polaris keeps it out of the error the call raises, along with
+	 * the driver's `secrets`.
+	 */
+	readonly declareSecret: (secret: string) => void;
 }
 
 /** A driver's defaults for a request that sets none. */
@@ -379,9 +386,11 @@ export interface PolarisDriver {
 	 */
 	readonly defaults?: DriverDefaults;
 	/**
-	 * The credentials the driver sends on its own: its configured key, one it
-	 * reads from the environment, the values of headers it was given. polaris
-	 * keeps them out of the errors it raises, as it does a per-call key.
+	 * The credentials the driver sends on every call, as they go out: its
+	 * configured key, the values of headers it was given. polaris keeps them
+	 * out of the errors it raises, as it does a per-call key. A credential
+	 * that can change from one call to the next (one the driver reads from the
+	 * environment) is declared per call with `DriverCall.declareSecret`.
 	 */
 	readonly secrets?: readonly string[];
 	chat(request: ChatRequest, call: DriverCall): Promise<ChatResponse>;
