@@ -150,7 +150,7 @@ export async function connectMcp(options: McpOptions): Promise<McpClient> {
 			]);
 		}
 		const version = init.protocolVersion;
-		if (!(MCP_PROTOCOL_VERSIONS as readonly string[]).includes(version)) {
+		if (!MCP_PROTOCOL_VERSIONS.some((known) => known === version)) {
 			throw new E_POLARIS_MCP([
 				options.name,
 				`it speaks protocol version '${version.slice(0, 40)}', which polaris does not`,
@@ -407,7 +407,7 @@ export class McpClient {
 								? entry.title
 								: "",
 					inputSchema: isObject(entry.inputSchema)
-						? (entry.inputSchema as JsonSchema)
+						? entry.inputSchema
 						: undefined,
 				});
 			}

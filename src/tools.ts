@@ -145,20 +145,21 @@ export function defineTool(
 		]);
 	}
 	const label = `tool '${spec.name}'`;
-	const hasSchema = "schema" in spec && spec.schema !== undefined;
-	const hasInputSchema =
-		"inputSchema" in spec && spec.inputSchema !== undefined;
-	if (hasSchema === hasInputSchema) {
+	const given = "schema" in spec ? spec.schema : undefined;
+	const plain = "inputSchema" in spec ? spec.inputSchema : undefined;
+	let schema: StandardSchema;
+	if (given !== undefined && plain === undefined) {
+		schema = given;
+	} else if (plain !== undefined && given === undefined) {
+		schema = jsonSchema(plain, label);
+	} else {
 		throw new E_POLARIS_INVALID_REQUEST([
 			`${label} takes one of \`schema\` (a Standard Schema) and \`inputSchema\` (a JSON Schema)`,
 		]);
 	}
-	const schema: StandardSchema = hasSchema
-		? (spec as ToolSpec<StandardSchema>).schema
-		: jsonSchema((spec as JsonSchemaToolSpec<unknown>).inputSchema, label);
 	const standard = schema["~standard"];
 	const inputSchema = objectJsonSchema(schema, label);
-	const run = spec.run as (input: unknown, context: ToolContext) => unknown;
+	const run: (input: unknown, context: ToolContext) => unknown = spec.run;
 
 	return {
 		name: spec.name,
@@ -322,8 +323,8 @@ export class RunTools {
 	/** Let the tools added during the turn into the run. */
 	commit(): void {
 		for (const name of this.#activated) {
-			// Only an inactive tool is activated, and only here does it leave.
-			const tool = this.#inactive.get(name) as PolarisTool;
+			const tool = this.#inactive.get(name);
+			if (tool === undefined) continue;
 			this.#inactive.delete(name);
 			this.#active.set(name, tool);
 		}

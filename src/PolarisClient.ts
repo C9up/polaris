@@ -380,19 +380,17 @@ export class PolarisClient {
 					calls.map((call, index) => [
 						index,
 						runToolCall(call, tools, signal, options.onToolError).then(
-							(result) => ({ index, result }),
+							(result) => ({ index, call, result }),
 						),
 					]),
 				);
 				while (running.size > 0) {
-					const { index, result } = await untilAborted(
+					const { index, call, result } = await untilAborted(
 						Promise.race(running.values()),
 						signal,
 					);
 					running.delete(index);
 					results[index] = result;
-					// `index` comes from `calls`, so the call is there.
-					const call = calls[index] as ToolCallPart;
 					yield { type: "tool_result", call, result };
 				}
 				tally.answer(results);

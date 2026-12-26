@@ -154,6 +154,21 @@ function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isSchema(value: unknown): value is Schema {
+	return typeof value === "boolean" || isObject(value);
+}
+
+/** The schemas of a list keyword; `checkSchema` already refused anything else. */
+function schemasOf(value: unknown): Schema[] {
+	return Array.isArray(value) ? value.filter(isSchema) : [];
+}
+
+/** The strings of `type` or `required`, given as one or as a list. */
+function stringsOf(value: unknown): string[] {
+	const list: unknown[] = Array.isArray(value) ? value : [value];
+	return list.filter((item) => typeof item === "string");
+}
+
 function checkSchema(schema: unknown, label: string): Schema {
 	if (!isObject(schema)) refuse(label, "the schema must be an object");
 	let length: number;
@@ -260,7 +275,11 @@ function walkSchema(
 			case "maxItems":
 			case "minLength":
 			case "maxLength":
-				if (!Number.isSafeInteger(value) || (value as number) < 0) {
+				if (
+					typeof value !== "number" ||
+					!Number.isSafeInteger(value) ||
+					value < 0
+				) {
 					refuse(label, `${where} must be a non-negative integer`);
 				}
 				break;
@@ -400,7 +419,7 @@ function validate(
 	}
 
 	if (s.type !== undefined) {
-		const types = (Array.isArray(s.type) ? s.type : [s.type]) as string[];
+		const types = stringsOf(s.type);
 		if (!types.some((type) => hasType(value, type))) {
 			report(check, path, `must be ${types.join(" or ")}`);
 			return;
@@ -426,18 +445,18 @@ function validate(
 	else if (isObject(value)) checkObject(check, s, value, path, next);
 
 	if (Array.isArray(s.allOf)) {
-		for (const part of s.allOf as Schema[]) {
+		for (const part of schemasOf(s.allOf)) {
 			validate(check, part, value, path, next);
 		}
 	}
 	if (Array.isArray(s.anyOf)) {
-		const options = s.anyOf as Schema[];
+		const options = schemasOf(s.anyOf);
 		if (!options.some((option) => passes(check, option, value, next))) {
 			report(check, path, "does not match any of the allowed shapes");
 		}
 	}
 	if (Array.isArray(s.oneOf)) {
-		const matching = (s.oneOf as Schema[]).filter((option) =>
+		const matching = schemasOf(s.oneOf).filter((option) =>
 			passes(check, option, value, next),
 		).length;
 		if (matching !== 1) {
@@ -450,7 +469,7 @@ function validate(
 			);
 		}
 	}
-	if (s.not !== undefined && passes(check, s.not as Schema, value, next)) {
+	if (isSchema(s.not) && passes(check, s.not, value, next)) {
 		report(check, path, "matches a shape that is not allowed");
 	}
 }
@@ -515,13 +534,10 @@ function checkArray(
 	if (typeof s.maxItems === "number" && value.length > s.maxItems) {
 		report(check, path, `must have at most ${s.maxItems} items`);
 	}
-	const prefix = Array.isArray(s.prefixItems)
-		? (s.prefixItems as Schema[])
-		: [];
+	const prefix = schemasOf(s.prefixItems);
 	value.forEach((item, index) => {
-		const itemSchema =
-			index < prefix.length ? prefix[index] : (s.items as Schema | undefined);
-		if (itemSchema !== undefined) {
+		const itemSchema = index < prefix.length ? prefix[index] : s.items;
+		if (isSchema(itemSchema)) {
 			validate(check, itemSchema, item, [...path, index], depth);
 		}
 	});
@@ -531,9 +547,10 @@ function checkArray(
 			report(check, path, "must not repeat an item");
 		}
 	}
+	const { contains } = s;
 	if (
-		s.contains !== undefined &&
-		!value.some((item) => passes(check, s.contains as Schema, item, depth))
+		isSchema(contains) &&
+		!value.some((item) => passes(check, contains, item, depth))
 	) {
 		report(check, path, "must contain an item of the expected shape");
 	}
@@ -554,7 +571,7 @@ function checkObject(
 		report(check, path, `must have at most ${s.maxProperties} properties`);
 	}
 	if (Array.isArray(s.required)) {
-		for (const name of s.required as string[]) {
+		for (const name of stringsOf(s.required)) {
 			if (!Object.hasOwn(value, name)) {
 				report(check, [...path, name], "is required");
 			}
@@ -566,31 +583,26 @@ function checkObject(
 		: [];
 	for (const key of keys) {
 		const at = [...path, key];
-		if (s.propertyNames !== undefined) {
-			validate(check, s.propertyNames as Schema, key, at, depth);
+		if (isSchema(s.propertyNames)) {
+			validate(check, s.propertyNames, key, at, depth);
 		}
 		let known = false;
 		if (Object.hasOwn(properties, key)) {
 			known = true;
-			validate(check, properties[key] as Schema, value[key], at, depth);
+			const child: unknown = properties[key];
+			if (isSchema(child)) validate(check, child, value[key], at, depth);
 		}
 		for (const [pattern, child] of patterned) {
 			if (regex(pattern).test(key)) {
 				known = true;
-				validate(check, child as Schema, value[key], at, depth);
+				if (isSchema(child)) validate(check, child, value[key], at, depth);
 			}
 		}
 		if (!known && s.additionalProperties !== undefined) {
 			if (s.additionalProperties === false) {
 				report(check, at, "is not an expected property");
-			} else {
-				validate(
-					check,
-					s.additionalProperties as Schema,
-					value[key],
-					at,
-					depth,
-				);
+			} else if (isSchema(s.additionalProperties)) {
+				validate(check, s.additionalProperties, value[key], at, depth);
 			}
 		}
 	}
