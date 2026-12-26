@@ -392,7 +392,7 @@ once.
 
 ```ts
 // app/mcp/tools.ts
-import { app } from '#start/app'
+import { app } from '#start/app.js'
 
 export default async function tools() {
   await app.boot()
@@ -412,7 +412,7 @@ carries one JSON-RPC message (`initialize`, `ping`, `tools/list`,
 
 ```ts
 import { mcpEndpoint } from '@c9up/polaris/mcp'
-import tools from '#app/mcp/tools'
+import tools from '#app/mcp/tools.js'
 
 const mcp = mcpEndpoint({ tools: await tools(), name: 'cantons', version: '1.0.0' })
 
