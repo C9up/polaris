@@ -33,13 +33,11 @@ export interface SseSink {
 
 /** How a streamed reply ended. */
 export type StreamToResult =
-	| { readonly status: "done"; readonly response: ChatResponse }
-	| SseFailure;
+	{ readonly status: "done"; readonly response: ChatResponse } | SseFailure;
 
 /** How a streamed tool run ended. */
 export type StreamRunToResult =
-	| { readonly status: "done"; readonly result: RunResult }
-	| SseFailure;
+	{ readonly status: "done"; readonly result: RunResult } | SseFailure;
 
 /** The ways a stream to the browser ends without its last event. */
 export type SseFailure =

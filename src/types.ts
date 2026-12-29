@@ -88,10 +88,7 @@ export interface ToolResultPart {
 
 export type UserPart = TextPart | ImagePart | ToolResultPart;
 export type AssistantPart =
-	| TextPart
-	| ReasoningPart
-	| ToolCallPart
-	| ProviderPart;
+	TextPart | ReasoningPart | ToolCallPart | ProviderPart;
 export type ContentPart = UserPart | AssistantPart;
 
 export interface UserMessage {
